@@ -36,6 +36,10 @@
 .PARAMETER Out
   Output folder. Default: .\xreveal-samples-<time>.
 
+.PARAMETER StopFile
+  Stop (and write summary.md) once this file exists: how a script that started the sampler stops it
+  without Ctrl+C. card.py uses it.
+
 .PARAMETER Analyze
   A folder from an earlier run: rebuild samples.csv from its raw files and write summary.md and
   minutes.csv again. scripts/verify/analyze.py writes the same summary from the same folder.
@@ -49,7 +53,8 @@ param(
     [double]$Minutes = 0,
     [int]$IntervalSeconds = 5,
     [string]$Out,
-    [string]$Analyze
+    [string]$Analyze,
+    [string]$StopFile
 )
 $ErrorActionPreference = 'Stop'
 $inv = [Globalization.CultureInfo]::InvariantCulture
@@ -404,6 +409,7 @@ function Start-Typeperf($c) {
 try {
     while ($true) {
         if ($Minutes -gt 0 -and $clock.Elapsed.TotalMinutes -ge $Minutes) { break }
+        if ($StopFile -and (Test-Path $StopFile)) { break }
         $now = Get-Date
 
         # Attach: the given process once, or the newest one called -Name.
