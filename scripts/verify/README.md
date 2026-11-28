@@ -105,7 +105,7 @@ output, when `system_profiler` doesn't find it).
   window, the overlay on, sound on). The backup is put back byte for byte at the end, even after a
   failure or Ctrl+C; `run.log` says so. It refuses to start while xReveal is running.
 - **Keep away from the Mac.** xReveal comes to the front before Fullscreen keys (#200). Only the
-  unplug/replug steps ask for a person, on the terminal; `--no-manual` marks them not run.
+  unplug/replug steps ask for a person: on the terminal, or, run without one (in the background), out loud with `say`, the runner watching the card leave and come back on USB itself and waiting up to 10 min a step. `--no-manual` marks them not run.
 - **Sleep/wake** needs the card's one-time sudoers entry for `pmset sleepnow` and
   `pmset schedule wake`; without it the row is not run. **Audio output** needs a second wired
   output (a USB audio adapter; the card's own sound device doesn't count); without one the batch

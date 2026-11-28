@@ -185,6 +185,41 @@ def xreveal_pids():
     return {int(p) for p in r.stdout.split()}
 
 
+def ips_for(pid):
+    """ReportCrash's xreveal*.ips reports of process `pid` (their second JSON part's "pid")."""
+    found = []
+    for name in sorted(os.listdir(REPORTS)) if os.path.isdir(REPORTS) else []:
+        if not (name.startswith("xreveal") and name.endswith(".ips")):
+            continue
+        try:
+            with open(os.path.join(REPORTS, name), encoding="utf-8", errors="replace") as f:
+                body = f.read().split("\n", 1)[1]
+            if json.loads(body).get("pid") == pid:
+                found.append(name)
+        except (OSError, IndexError, ValueError):
+            continue
+    return found
+
+
+UNPLUG_WAIT = 600   # s: how long a spoken unplug/replug step waits for the person
+
+
+def say(text):
+    """Speaks `text` (the unattended unplug/replug steps)."""
+    subprocess.run(["say", text], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def wait_for_usb(name, timeout):
+    """Waits for a USB device named `name` to be on the bus (ioreg); returns when it appeared."""
+    end = time.time() + timeout
+    while time.time() < end:
+        r = subprocess.run(["ioreg", "-p", "IOUSB", "-w0"], stdout=subprocess.PIPE, universal_newlines=True)
+        if any(name in line for line in r.stdout.splitlines()):
+            return time.time()
+        time.sleep(0.2)
+    return None
+
+
 def alive(pid):
     try:
         os.kill(pid, 0)
@@ -1103,20 +1138,38 @@ class Run:
         if self.args.no_manual:
             out["not_run"] = "skipped (--no-manual)"
             return
-        if not sys.stdin.isatty():
-            out["not_run"] = "no terminal to ask on"
-            return
         d = self.main
         self.phase("unplug")
+        spoken = not sys.stdin.isatty()   # run unattended (no terminal): the Mac says each step out loud
+        if spoken:
+            self.log("unplug/replug: no terminal, so each step is spoken; the runner watches the card itself")
         for i in range(n):
-            input("\n>>> Unplug {} ({} of {}) and press Enter. ".format(self.card, i + 1, n))
-            gone = d.until(lambda s: s["screen"].startswith("Unplugged"), 10)
-            self.log("  unplugged: {}".format("Card-unplugged screen" if gone is not None else "no Card-unplugged screen: " + d.last["screen"]))
-            input(">>> Plug it back in, then press Enter right away. ")
-            back_at = time.time()
+            if spoken:
+                say("Unplug the capture card. {} of {}.".format(i + 1, n))
+                self.log(">>> Unplug {} ({} of {}).".format(self.card, i + 1, n))
+                gone = d.until(lambda s: s["screen"].startswith("Unplugged"), UNPLUG_WAIT)
+                if gone is None:
+                    out["not_run"] = "nobody unplugged the card within {} min".format(UNPLUG_WAIT // 60)
+                    self.log("  " + out["not_run"])
+                    break
+                self.log("  unplugged: Card-unplugged screen")
+                time.sleep(3)
+                say("Plug it back in.")
+                self.log(">>> Plug it back in.")
+                back_at = wait_for_usb(self.card, UNPLUG_WAIT)   # when the card is on USB again
+                if back_at is None:
+                    out["not_run"] = "the card wasn't plugged back within {} min".format(UNPLUG_WAIT // 60)
+                    self.log("  " + out["not_run"])
+                    break
+            else:
+                input("\n>>> Unplug {} ({} of {}) and press Enter. ".format(self.card, i + 1, n))
+                gone = d.until(lambda s: s["screen"].startswith("Unplugged"), 10)
+                self.log("  unplugged: {}".format("Card-unplugged screen" if gone is not None else "no Card-unplugged screen: " + d.last["screen"]))
+                input(">>> Plug it back in, then press Enter right away. ")
+                back_at = time.time()
             back = d.until(showing(name=self.card), 30, since=back_at)
             out["cycles"].append(back)
-            self.log("  picture back {}".format("%.1f s after Enter" % back if back is not None else "NOT within 30 s"))
+            self.log("  picture back {}".format("%.1f s after the card was back" % back if back is not None else "NOT within 30 s"))
             d.idle(10)
         self.phase("")
 
@@ -1223,7 +1276,6 @@ class Run:
         for kind in ("panic", "abort", "native"):
             row = {"kind": kind}
             out.append(row)
-            reports = set(os.listdir(REPORTS)) if os.path.isdir(REPORTS) else set()
             launched = time.time()
             try:
                 d, s, took = self.launch("crash-" + kind, env=("XREVEAL_CRASH_TEST=" + kind,))
@@ -1232,11 +1284,13 @@ class Run:
                 self.drivers.remove(d)
                 d.close()
                 # macOS writes the .ips a few seconds after the crash; a panic may leave none.
-                end = time.time() + (5 if kind == "panic" else 30)
+                # Matched by the pid inside the report, not by a new file name: macOS can rewrite an
+                # old report's file, and may take a while (or, after many crashes, skip one).
+                end = time.time() + (5 if kind == "panic" else 60)
                 new = []
                 while time.time() < end and not new:
                     time.sleep(1)
-                    new = sorted(f for f in set(os.listdir(REPORTS)) - reports if f.startswith("xreveal") and f.endswith(".ips")) if os.path.isdir(REPORTS) else []
+                    new = ips_for(d.pid)
                 row["ips"] = new
                 row["panic_file"] = os.path.exists(PANIC) and os.path.getmtime(PANIC) >= launched   # this run's, not the last test's
                 log_from = os.path.getsize(XLOG) if os.path.exists(XLOG) else 0
