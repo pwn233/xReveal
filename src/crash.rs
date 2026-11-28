@@ -14,6 +14,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -170,12 +171,25 @@ pub fn remember_setup(setup: &Setup) {
     }
 }
 
+/// Whether a panic has been recorded in `last-panic.txt` in this run.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
+/// True only for the run's first panic, the one to keep (#230). Later panics follow from it: on
+/// Windows the UI runs inside GPUI's window procedure, which can't unwind, so a panic there is
+/// followed by "panic in a function that cannot unwind", which would hide the real one.
+fn first_panic_of_run() -> bool {
+    !PANICKED.swap(true, Ordering::SeqCst)
+}
+
 fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let message = info.payload_as_str().unwrap_or("(no message)");
     let location = info.location().map_or_else(|| "unknown".to_owned(), |l| format!("{}:{}:{}", l.file(), l.line(), l.column()));
     let thread = std::thread::current();
     let thread = thread.name().unwrap_or("unnamed");
     crate::log::from_panic_hook(&format!("{message} at {location} on thread {thread}"));
+    if !first_panic_of_run() {
+        return;
+    }
     let Some(folder) = FOLDER.get() else { return };
     let setup = match SETUP.try_lock() {
         Ok(summary) => summary.clone(),
@@ -832,6 +846,13 @@ pub fn crash_now(test: CrashTest) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_first_panic_of_a_run_is_kept() {
+        assert!(first_panic_of_run());
+        assert!(!first_panic_of_run());
+        assert!(!first_panic_of_run());
+    }
 
     #[test]
     fn times_round_trip_through_utc_text() {
