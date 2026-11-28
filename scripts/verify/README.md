@@ -85,16 +85,22 @@ When waiting by name, a sampler picks up the next xReveal after one exits; the s
 first one and lists the rest. A process that isn't the sampler's child has no readable exit code on
 macOS; on Windows the script keeps a handle so it can record it.
 
-## The macOS card runner
+## The card runner
 
-`card-macos.py` runs the macOS verification card (#220) on the MacBook with the PS5 idle on the
+`card.py` runs the verification card on either OS, with the same steps, rules and run folder; each
+OS has its own way to launch, sample, sleep and find crash reports. `card-macos.py` is its old name
+on the Mac and runs it.
+
+### macOS
+
+`card.py` runs the macOS verification card (#220) on the MacBook with the PS5 idle on the
 Reference card: build the app first with `scripts/dev-app.sh --release` (it launches it: quit it),
 quit xReveal, then in Terminal, from the repository:
 
 ```sh
-/usr/bin/python3 -I scripts/verify/card-macos.py               # the whole card, about 4½ hours
-/usr/bin/python3 -I scripts/verify/card-macos.py --quick       # every step, shortened (~20 min)
-/usr/bin/python3 -I scripts/verify/card-macos.py --no-manual   # skip the unplug/replug by hand
+/usr/bin/python3 -I scripts/verify/card.py               # the whole card, about 4½ hours
+/usr/bin/python3 -I scripts/verify/card.py --quick       # every step, shortened (~20 min)
+/usr/bin/python3 -I scripts/verify/card.py --no-manual   # skip the unplug/replug by hand
 ```
 
 Other options: `--out DIR` (default `~/Documents/xreveal-card-macos-<date>-<time>/`), `--app PATH`
@@ -125,3 +131,49 @@ the measured values and ✅/❌/not run/inconclusive. Post `card.md` on #220.
 What `state` can't show is said in `card.md`'s notes: the update tip, the crash note bar and What's
 new aren't in `state` (What's new counts as closed when `whats-new-seen` is saved again after
 Got it), and an Audio output switch is judged on `audio_output`, not on hearing the sound.
+
+### Windows
+
+`card.py` runs the Windows verification card (#227) on the Windows PC from #160, with the PS5 idle
+on the Reference card and both monitors on. It needs Python 3.9 or later (for example
+`winget install Python.Python.3.13 --scope user`, no admin). Build with `cargo build --release`,
+quit xReveal, then from the repository:
+
+```powershell
+py -3 -I scripts\verify\card.py               # the whole card, about 5 hours
+py -3 -I scripts\verify\card.py --quick       # every step, shortened (~25 min)
+py -3 -I scripts\verify\card.py --no-manual   # skip the unplug/replug by hand
+```
+
+The options are macOS's: `--app` defaults to `target\release\xreveal.exe`, `--out` to
+`Documents\xreveal-card-windows-<date>-<time>\`, and `--audio-output NAME` picks the second output
+by name (default: a monitor's DisplayPort or HDMI audio).
+
+- **One-time setup:** WER LocalDumps for `xreveal.exe` (#193), in an admin prompt:
+  `reg add "HKLM\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\xreveal.exe" /v DumpType /t REG_DWORD /d 1 /f`.
+  Crash capture works without it (event 1000 and `Report.wer`); the dumps are extra evidence.
+- **Admin, once a run:** `powercfg /requests` needs admin, so the runner starts one elevated helper
+  with a UAC prompt. Approve it; without it the display-awake row is not run.
+- **Before and after:** as on macOS, `setup.toml` (in `%LOCALAPPDATA%\xReveal\`) is backed up, set
+  to the card's values and put back byte for byte. On Windows `[window]` is the client area, so
+  #194's 1711×974 window is `1695 × 935`. The Camera and Microphone privacy switches are put back
+  as they were.
+- **Launch:** `xreveal.exe` is started with stdin and stdout as pipes and Windows' default error
+  mode (`CREATE_DEFAULT_ERROR_MODE`). A runner started from Git Bash would otherwise pass on
+  `SEM_NOGPFAULTERRORBOX`, and WER would never report xReveal's crashes (#214).
+- **The sampler** is `sample-windows.ps1`, stopped through its `-StopFile`. The runner reads GDI and
+  USER objects itself (`GetGuiResources`, into `states.csv`).
+- **Windows' own steps:** the Monitor batch (3440×1440 ↔ 2560×1440, through Display › Monitor);
+  privacy flips through HKCU `ConsentStore\{webcam,microphone}\NonPackaged`, which xReveal reads
+  live; sleep/wake as S3 with a resume timer 60 s on (no admin), after which the runner moves the
+  mouse by 0 to turn the display on and times the picture from the display coming on
+  (`GUID_CONSOLE_DISPLAY_STATE`, which also judges "the display never turned off").
+- **Unplug/replug:** prompted on the terminal or, with no terminal, spoken (System.Speech), the
+  runner watching for the card in Plug and Play.
+- **Not run when missing:** the Source batch without a second camera (a USB webcam), the Audio
+  output batch without a second output.
+- **Rows that differ from macOS:** GPU is judged (≤ 10%, the busiest `GPU Engine`); memory has two
+  ceilings (Task Manager's Memory ≤ 40 MB; Dedicated GPU memory ≤ 120 MB Windowed, ≤ 290 MB
+  Fullscreen); leaks are judged on Private Bytes, GPU memory, handles, threads and GDI/USER objects,
+  and each batch on handles per cycle too; privacy flips are a row of their own; crash capture
+  matches event 1000 and the LocalDumps dump by process ID. Post `card.md` on #227.
