@@ -4,6 +4,7 @@ pub mod echo;
 pub mod pacer;
 pub mod pipeline;
 pub mod ring;
+pub mod thread;
 
 use std::time::{Duration, Instant};
 

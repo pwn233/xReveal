@@ -31,11 +31,11 @@ pub struct AudioDevice {
 }
 
 pub fn inputs() -> Vec<AudioDevice> {
-    devices(true)
+    super::thread::call(|| devices(true))
 }
 
 pub fn outputs() -> Vec<AudioDevice> {
-    devices(false)
+    super::thread::call(|| devices(false))
 }
 
 fn devices(input: bool) -> Vec<AudioDevice> {
@@ -83,6 +83,11 @@ pub fn by_serial(card_name: &str, card_serial: Option<&str>, inputs: &[AudioDevi
 /// What the input or output with cpal ID `id` is, for the echo guard (#112). `None` is the system
 /// output.
 pub fn kind(id: Option<&str>, input: bool) -> super::echo::DeviceKind {
+    let id = id.map(str::to_owned);
+    super::thread::call(move || kind_here(id.as_deref(), input))
+}
+
+fn kind_here(id: Option<&str>, input: bool) -> super::echo::DeviceKind {
     let id = match id {
         Some(id) => id.to_owned(),
         None => match find(None, input).and_then(|d| d.id().ok()) {
@@ -155,8 +160,8 @@ pub struct Mix {
 
 /// Sound playing from one input to one output; stops when dropped.
 pub struct AudioPipeline {
-    _input: cpal::Stream,
-    _output: cpal::Stream,
+    /// The input and output streams, dropped on the audio thread (#231).
+    streams: Option<(cpal::Stream, cpal::Stream)>,
     shared: Arc<Shared>,
     pub input_id: String,
     /// The output's ID, or `None` for the system output.
@@ -169,7 +174,14 @@ pub struct AudioPipeline {
 impl AudioPipeline {
     /// Plays input `input_id` on output `output_id` (`None`: the system output). `buffer` is the
     /// output buffer remembered for that device; macOS otherwise asks for [`MAC_BUFFER`].
+    ///
+    /// On Windows it all happens on the audio thread (#231), and the UI waits for it.
     pub fn start(input_id: &str, output_id: Option<&str>, buffer: Option<u32>, mix: Mix) -> Result<Self, String> {
+        let (input_id, output_id) = (input_id.to_owned(), output_id.map(str::to_owned));
+        super::thread::call(move || Self::start_here(&input_id, output_id.as_deref(), buffer, mix))
+    }
+
+    fn start_here(input_id: &str, output_id: Option<&str>, buffer: Option<u32>, mix: Mix) -> Result<Self, String> {
         let input = find(Some(input_id), true).ok_or("The sound input isn't connected.")?;
         let output = find(output_id, false).ok_or("The sound output isn't connected.")?;
         let in_default = input.default_input_config().map_err(|e| format!("Sound input: {e}"))?;
@@ -228,8 +240,7 @@ impl AudioPipeline {
 
         let description = output.description().ok();
         Ok(Self {
-            _input: input_stream,
-            _output: output_stream,
+            streams: Some((input_stream, output_stream)),
             shared,
             input_id: input_id.to_owned(),
             output_id: output_id.map(str::to_owned),
@@ -275,6 +286,15 @@ impl AudioPipeline {
     /// What the OS said when it stopped a stream.
     pub fn error(&self) -> Option<String> {
         self.shared.error.lock().ok().and_then(|e| e.clone())
+    }
+}
+
+impl Drop for AudioPipeline {
+    /// The streams close on the thread that opened them, in order with the next start (#231).
+    fn drop(&mut self) {
+        if let Some(streams) = self.streams.take() {
+            super::thread::drop_later(streams);
+        }
     }
 }
 
