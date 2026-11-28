@@ -85,7 +85,7 @@ mod windows {
 
 #[cfg(test)]
 mod tests {
-    use super::{call, drop_later};
+    use super::call;
 
     #[test]
     fn a_call_returns_its_result() {
@@ -109,7 +109,7 @@ mod tests {
                 let _ = self.0.send("dropped");
             }
         }
-        drop_later(Tell(sender.clone()));
+        super::drop_later(Tell(sender.clone()));
         call(move || sender.send("called").unwrap());
         assert_eq!(receiver.iter().take(2).collect::<Vec<_>>(), ["dropped", "called"]);
     }
