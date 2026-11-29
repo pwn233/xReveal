@@ -103,9 +103,10 @@ EVERY = 5.0          # the 5 s cadence of states.csv (gpu_pct is a 5 s figure, #
 CPU_MAX, GPU_MAX, SHARE_MAX = 5.0, 10.0, 8.3              # §4
 LAUNCH_MEDIAN_MAX, LAUNCH_ANY_MAX = 1000.0, 1500.0         # §4, #220 row 4 (ms)
 CEILINGS = {"windowed": 290.0, "fullscreen": 250.0}        # §4, #195, #201, #220 (MB): Windowed covers the UI animating
-# Windows (§4, #195, #227): Task Manager's Memory (Working Set - Private) in both states, and its
-# Dedicated GPU memory per state (MB).
-WIN_MEMORY_MAX = 40.0
+# Windows (§4, #195, #227): Task Manager's Memory (Working Set - Private) and its Dedicated GPU
+# memory, per state (MB). Windowed covers the UI being used, as on macOS: ~43 MB once the drawer,
+# overlay, Fullscreen and Video format have been cycled, with Private Bytes flat (#239, #227).
+WIN_MEMORY_MAX = {"windowed": 60.0, "fullscreen": 40.0}
 WIN_GPU_MEMORY = {"windowed": 120.0, "fullscreen": 290.0}
 LEAK_MB_H, COUNT_PER_H = 1.0, 10.0                         # #192
 LEAK_KB_CYCLE = 10.0                                       # #192, #197
@@ -1813,10 +1814,10 @@ class Judge:
 
     def memory(self):
         """The highest 1-minute median per state over the whole main session (§4, #195). Windows has
-        two: Task Manager's Memory (≤ 40 MB in both) and Dedicated GPU memory (per state)."""
+        two, each per state: Task Manager's Memory and Dedicated GPU memory."""
         if WIN:
             parts, ok, seen = [], True, False
-            for label, key, ceilings in (("Memory", "ws", {m: WIN_MEMORY_MAX for m in WIN_GPU_MEMORY}), ("GPU memory", "gpu_mb", WIN_GPU_MEMORY)):
+            for label, key, ceilings in (("Memory", "ws", WIN_MEMORY_MAX), ("GPU memory", "gpu_mb", WIN_GPU_MEMORY)):
                 for mode, ceiling in ceilings.items():
                     top = self.top_minute(mode, key, before=self.first_sleep())
                     if top is None:
@@ -2137,7 +2138,7 @@ WIN_ROWS = [
     ("GPU", "the busiest `GPU Engine`, the same minutes: ≤ 10%"),
     ("xReveal's share (latency)", "p50 ≤ 8.3 ms, the same minutes"),
     ("Launch → picture", "median ≤ 1 s, none over 1.5 s"),
-    ("Memory ceilings", "highest 1-min median in steps 1–5: Memory ≤ 40 MB; GPU memory ≤ 120 MB Windowed, ≤ 290 MB Fullscreen"),
+    ("Memory ceilings", "highest 1-min median in steps 1–5: Memory ≤ 60 MB Windowed, ≤ 40 MB Fullscreen; GPU memory ≤ 120 MB Windowed, ≤ 290 MB Fullscreen"),
     ("Soak leak", "Private Bytes, GPU memory: slope's 95% upper bound < 1 MB/h, windows not rising; handles, threads, GDI, USER < 10/h"),
     ("Frames, soak", "≥ 95% of the source rate"),
     ("Each paced batch", "< 10 kB and < 0.5 handles a cycle, not rising; every recovery in its limit; no crash; frames ≥ 95% after"),

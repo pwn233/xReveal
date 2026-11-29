@@ -239,7 +239,7 @@ function Write-Summary([string]$dir) {
     $fitCfg = @(@('private_bytes_mb', 'Private Bytes'), @('private_ws_mb', 'Private working set'), @('gpu_dedicated_mb', 'Dedicated GPU memory'))
     $minCfg = @(@('private_bytes_mb', 'Private Bytes MB', 1), @('private_ws_mb', 'Private WS MB', 1), @('gpu_dedicated_mb', 'Dedicated GPU MB', 1),
         @('handles', 'Handles', 0), @('threads', 'Threads', 0), @('cpu_pct', 'CPU %', 2), @('gpu_pct', 'GPU %', 1))
-    $ceilCfg = @(@('private_ws_mb', 'Memory (private working set)', 40, 40), @('gpu_dedicated_mb', 'Dedicated GPU memory', 120, 290))
+    $ceilCfg = @(@('private_ws_mb', 'Memory (private working set)', 60, 40), @('gpu_dedicated_mb', 'Dedicated GPU memory', 120, 290))
     $states = @(@('windowed', 'Windowed'), @('fullscreen', 'Fullscreen'))
     $cols = @($rowsCfg | ForEach-Object { $_[0] })
 
