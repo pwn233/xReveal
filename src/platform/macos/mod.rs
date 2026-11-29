@@ -161,6 +161,11 @@ impl VideoPipeline {
         self.switch_to(&identity.os_id, choice)
     }
 
+    /// A reopen finished since the last check: never here, as [`retry`](Self::retry) opens at once.
+    pub fn poll_reopen(&mut self) -> bool {
+        false
+    }
+
     /// The Source xReveal is trying to show, even while it can't.
     pub fn wanted(&self) -> Option<&(SourceIdentity, VideoFormat)> {
         self.wanted.as_ref()

@@ -15,6 +15,7 @@ mod surface;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -50,6 +51,8 @@ pub struct VideoPipeline {
     settings_owner: Option<isize>,
     /// The stream was closed so the settings window could open (it reopens when that closes).
     paused_for_settings: bool,
+    /// A reopen of the wanted Source running off the UI thread (#238); dropping it cancels it.
+    reopening: Option<mpsc::Receiver<Reopened>>,
     slot: Arc<FrameSlot<Frame>>,
     shared: Arc<VideoShared>,
     video_thread: Option<JoinHandle<()>>,
@@ -90,6 +93,7 @@ impl VideoPipeline {
             device_settings: None,
             settings_owner: None,
             paused_for_settings: false,
+            reopening: None,
             status: "No input found.".into(),
             sources: if started.is_ok() { media::list_sources() } else { Vec::new() },
             slot,
@@ -129,40 +133,51 @@ impl VideoPipeline {
         &self.sources
     }
 
-    /// Lists the capture devices again (e.g. after a card is plugged in).
+    /// Lists the capture devices again (e.g. after a card is plugged in). Not while a reopen runs:
+    /// listing opens each device, which would block here as long as the reopen does (#238), and
+    /// the reopen brings a fresh list.
     pub fn refresh_sources(&mut self) {
-        self.sources = media::list_sources();
+        if self.reopening.is_none() {
+            self.sources = media::list_sources();
+        }
     }
 
     /// Shows Source `os_id` at `choice`, replacing the current capture. The video surface stays;
     /// the picture restarts briefly (docs/spec/v1.md §2.3).
     pub fn switch_to(&mut self, os_id: &str, choice: VideoFormat) -> Result<(), String> {
         let info = self.sources.iter().find(|s| s.identity.os_id == os_id).ok_or("That input isn't connected.")?;
-        let native = source::best_native(&info.formats, choice).ok_or(format!("{} doesn't offer {choice}.", info.identity.name))?;
-        let name = info.identity.name.clone();
-        let identity = info.identity.clone();
-        self.wanted = Some((identity.clone(), choice));
+        self.wanted = Some((info.identity.clone(), choice));
         self.release();
-        // Asked before Media Foundation opens the device: the check creates its DirectShow filter.
-        self.has_device_settings = device_settings::available(os_id);
-        let capture = DeviceCapture::start(os_id, name.clone(), native, self.slot.clone()).map_err(|e| {
-            let error = if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
-                OpenError::Blocked("Windows is blocking camera access for desktop apps".into())
-            } else if media::is_busy(e.code()) {
-                OpenError::Busy(format!("{name} is being used by another app (OBS, Discord, a browser…). Close it to continue."))
-            } else {
-                OpenError::Failed(format!("Couldn't open {name}: {e}"))
-            };
-            let message = error.message().to_owned();
-            self.open_error = Some(error);
-            message
-        })?;
+        let opened = open_capture(&self.sources, os_id, choice, self.slot.clone());
+        self.install(opened)
+    }
+
+    /// Puts a capture opened for the wanted Source on screen, or keeps why it didn't open.
+    fn install(&mut self, opened: Result<Opened, Failed>) -> Result<(), String> {
+        let Some((identity, choice)) = self.wanted.clone() else { return Err("Nothing to show.".into()) };
+        let opened = opened.and_then(|opened| match opened.capture.begin() {
+            Ok(()) => Ok(opened),
+            Err(e) => Err(Failed { has_device_settings: Some(opened.has_device_settings), ..Failed::from_open(&identity.name, &e) }),
+        });
+        let opened = match opened {
+            Ok(opened) => opened,
+            Err(failed) => {
+                if let Some(settings) = failed.has_device_settings {
+                    self.has_device_settings = settings;
+                }
+                if failed.error.is_some() {
+                    self.open_error = failed.error;
+                }
+                return Err(failed.message);
+            }
+        };
+        self.has_device_settings = opened.has_device_settings;
         self.open_error = None;
         self.current = Some((identity, choice));
         self.started = Some(Instant::now());
         lock(&self.shared.flat).reset();
-        self.status = capture.description();
-        self.capture = Some(capture);
+        self.status = opened.capture.description();
+        self.capture = Some(opened.capture);
         Ok(())
     }
 
@@ -178,8 +193,9 @@ impl VideoPipeline {
         self.open_error.as_ref()
     }
 
-    /// Stops the capture (the card is gone); the Source stays wanted.
+    /// Stops the capture (the card is gone), and any reopen still running; the Source stays wanted.
     pub fn release(&mut self) {
+        self.reopening = None;
         if let Some(old) = self.capture.take() {
             old.stop();
         }
@@ -187,11 +203,54 @@ impl VideoPipeline {
         self.started = None;
     }
 
-    /// Opens the wanted Source again (it came back, or is no longer busy).
+    /// Opens the wanted Source again (it came back, or is no longer busy), on a thread of its own:
+    /// Windows' first open of a card after it's plugged back in blocks for about 5 s, and the
+    /// window must keep working meanwhile (#238). Always `Err` here, as nothing has opened yet:
+    /// [`poll_reopen`](Self::poll_reopen) says when it has. A retry while one runs does nothing.
     pub fn retry(&mut self) -> Result<(), String> {
         let (identity, choice) = self.wanted.clone().ok_or("Nothing to show.")?;
-        self.refresh_sources();
-        self.switch_to(&identity.os_id, choice)
+        if self.reopening.is_some() {
+            return Err(format!("Opening {}…", identity.name));
+        }
+        // A capture another app took stays Source busy until the reopen says otherwise, rather
+        // than showing another screen while it runs.
+        if let Some(code) = self.capture.as_ref().and_then(DeviceCapture::failure).filter(|code| media::is_busy(*code)) {
+            self.open_error = Failed::from_open(&identity.name, &code.into()).error;
+        }
+        self.release();
+        let (tx, rx) = mpsc::channel();
+        let slot = self.slot.clone();
+        let os_id = identity.os_id.clone();
+        std::thread::Builder::new()
+            .name("xreveal-reopen".into())
+            .spawn(move || {
+                let _ = media::startup();
+                // Listing reads each device's formats: that's the first, slow open.
+                let sources = media::list_sources();
+                let opened = open_capture(&sources, &os_id, choice, slot);
+                // Nobody waiting any more (released, switched, quit): the capture closes unstarted.
+                let _ = tx.send(Reopened { sources, opened });
+            })
+            .map_err(|e| format!("could not start the reopen: {e}"))?;
+        self.reopening = Some(rx);
+        Err(format!("Opening {}…", identity.name))
+    }
+
+    /// A reopen started by [`retry`](Self::retry) finished: `true` when the Source opened and its
+    /// picture is starting. Called on every signal check.
+    pub fn poll_reopen(&mut self) -> bool {
+        let Some(reopening) = &self.reopening else { return false };
+        let reopened = match reopening.try_recv() {
+            Ok(reopened) => reopened,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.reopening = None;
+                return false;
+            }
+        };
+        self.reopening = None;
+        self.sources = reopened.sources;
+        self.install(reopened.opened).is_ok()
     }
 
     /// The Source xReveal is trying to show, even while it can't.
@@ -304,6 +363,57 @@ impl VideoPipeline {
     /// What is being shown, e.g. `USB2 Video · 1280x720 @ 60 · NV12`, or why nothing is.
     pub fn description(&self) -> &str {
         &self.status
+    }
+}
+
+/// A capture opened for a Source, not started yet.
+struct Opened {
+    capture: DeviceCapture,
+    /// The device offers its own settings window.
+    has_device_settings: bool,
+}
+
+/// Why a Source didn't open: the message, and which screen it means when it's one of them.
+struct Failed {
+    message: String,
+    error: Option<OpenError>,
+    has_device_settings: Option<bool>,
+}
+
+impl Failed {
+    fn message(message: String) -> Self {
+        Self { message, error: None, has_device_settings: None }
+    }
+
+    fn from_open(name: &str, e: &windows::core::Error) -> Self {
+        let error = if e.code() == windows::Win32::Foundation::E_ACCESSDENIED {
+            OpenError::Blocked("Windows is blocking camera access for desktop apps".into())
+        } else if media::is_busy(e.code()) {
+            OpenError::Busy(format!("{name} is being used by another app (OBS, Discord, a browser…). Close it to continue."))
+        } else {
+            OpenError::Failed(format!("Couldn't open {name}: {e}"))
+        };
+        Self { message: error.message().to_owned(), error: Some(error), has_device_settings: None }
+    }
+}
+
+/// What a reopen off the UI thread found: the devices now, and the wanted one opened, or why not.
+struct Reopened {
+    sources: Vec<SourceInfo>,
+    opened: Result<Opened, Failed>,
+}
+
+/// Opens Source `os_id` from `sources` at `choice`, without starting it. Blocks while Windows opens
+/// the device, so the UI thread only calls it when that's quick (a Video format or Source picked).
+fn open_capture(sources: &[SourceInfo], os_id: &str, choice: VideoFormat, slot: Arc<FrameSlot<Frame>>) -> Result<Opened, Failed> {
+    let info = sources.iter().find(|s| s.identity.os_id == os_id).ok_or_else(|| Failed::message("That input isn't connected.".into()))?;
+    let name = info.identity.name.clone();
+    let native = source::best_native(&info.formats, choice).ok_or_else(|| Failed::message(format!("{name} doesn't offer {choice}.")))?;
+    // Asked before Media Foundation opens the device: the check creates its DirectShow filter.
+    let has_device_settings = device_settings::available(os_id);
+    match DeviceCapture::open(os_id, name.clone(), native, slot) {
+        Ok(capture) => Ok(Opened { capture, has_device_settings }),
+        Err(e) => Err(Failed { has_device_settings: Some(has_device_settings), ..Failed::from_open(&name, &e) }),
     }
 }
 
