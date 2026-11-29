@@ -583,6 +583,12 @@ impl XReveal {
                 self.showing_changed(window, cx);
                 return self.watch_signal(window, cx);
             }
+            // A reopen that ran off the UI thread (Windows, #238) has opened the card.
+            if video.poll_reopen() {
+                self.status = video.description().to_owned();
+                self.showing_changed(window, cx);
+                return self.watch_signal(window, cx);
+            }
             if video.settings_paused() {
                 break 'screen Screen::Starting;
             }
@@ -619,6 +625,9 @@ impl XReveal {
                             video.release();
                         }
                         self.unplugged = true;
+                    } else if self.unplugged && video.current().is_some() {
+                        // Opened again off the UI thread (Windows, #238).
+                        self.unplugged = false;
                     } else if (self.unplugged || observed.busy) && self.next_retry.is_none_or(|t| Instant::now() >= t) {
                         // Back, or maybe no longer busy: open it again (at most every 2 s).
                         self.next_retry = Some(Instant::now() + signal::BUSY_RETRY);

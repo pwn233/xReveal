@@ -277,9 +277,22 @@ pub struct DeviceCapture {
     pub format: StreamFormat,
 }
 
+// SAFETY: Media Foundation's device source and Source Reader are free-threaded (both threads are in
+// the MTA, or the objects aggregate the free-threaded marshaler); a capture opened on the reopen
+// thread (#238) is handed over whole and only used on the UI thread after that.
+unsafe impl Send for DeviceCapture {}
+
 impl DeviceCapture {
     /// Opens the device with symbolic link `link` at exactly `native` and starts delivering frames.
     pub fn start(link: &str, name: String, native: NativeFormat, slot: Arc<FrameSlot<Frame>>) -> Result<Self> {
+        let capture = Self::open(link, name, native, slot)?;
+        capture.begin()?;
+        Ok(capture)
+    }
+
+    /// Opens the device and negotiates `native`, without asking for frames yet: [`begin`] does.
+    /// The open can block for seconds (Windows' first open after a replug, #238).
+    pub fn open(link: &str, name: String, native: NativeFormat, slot: Arc<FrameSlot<Frame>>) -> Result<Self> {
         unsafe {
             let device = find_device(link)?.ok_or_else(|| windows::core::Error::from(MF_E_INVALIDMEDIATYPE))?;
             let source: IMFMediaSource = device.ActivateObject()?;
@@ -299,9 +312,13 @@ impl DeviceCapture {
                 state.reader = Some(reader.clone());
                 state.format = Some(format);
             }
-            reader.ReadSample(FIRST_VIDEO_STREAM, 0, None, None, None, None)?;
             Ok(Self { callback, _reader: reader, _source: source, name, format })
         }
+    }
+
+    /// Starts delivering frames into the slot.
+    pub fn begin(&self) -> Result<()> {
+        unsafe { self._reader.ReadSample(FIRST_VIDEO_STREAM, 0, None, None, None, None) }
     }
 
     pub fn description(&self) -> String {
