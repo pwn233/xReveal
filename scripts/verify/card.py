@@ -1465,7 +1465,8 @@ class Run:
             return
         d = self.main
         self.phase("unplug")
-        spoken = not sys.stdin.isatty()   # run unattended (no terminal): the Mac says each step out loud
+        # Run unattended (no terminal): each step is said out loud.
+        spoken = not (cardwin.has_terminal() if WIN else sys.stdin.isatty())
         if spoken:
             self.log("unplug/replug: no terminal, so each step is spoken; the runner watches the card itself")
         for i in range(n):
