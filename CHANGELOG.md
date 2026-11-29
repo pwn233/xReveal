@@ -2,6 +2,10 @@
 
 Each version's section is what xReveal shows in **What's new** after updating to it, and the body of its GitHub release. Keep it short, one line per change, in plain words.
 
+## 0.1.1 – unreleased
+
+- Small fixes and improvements.
+
 ## 0.1.0 – 2026-11-30
 
 - Play your console through a capture card with very little delay, on macOS and Windows.
