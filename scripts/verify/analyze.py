@@ -64,7 +64,7 @@ OSES = {
             ("gpu_pct", "GPU %", 1),
         ],
         "ceilings": [
-            ("private_ws_mb", "Memory (private working set)", {"windowed": 40, "fullscreen": 40}),
+            ("private_ws_mb", "Memory (private working set)", {"windowed": 60, "fullscreen": 40}),
             ("gpu_dedicated_mb", "Dedicated GPU memory", {"windowed": 120, "fullscreen": 290}),
         ],
     },

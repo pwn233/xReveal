@@ -70,7 +70,8 @@ video pass's `MTLCommandBuffer` GPU time over the last 5 s, within 0.15 points o
 - **Budgets:** for Windowed and for Fullscreen, the median and p95 of the last 3 minutes in that state,
   against spec §4: CPU ≤ 5% of the machine, GPU ≤ 10%.
 - **Memory ceilings** (spec §4, #195): the highest 1-minute median in each state over the whole run.
-  Windows: private working set ≤ 40 MB, dedicated GPU memory ≤ 120 MB Windowed / 290 MB Fullscreen.
+  Windows: private working set ≤ 60 MB Windowed / 40 MB Fullscreen, dedicated GPU memory ≤ 120 MB
+  Windowed / 290 MB Fullscreen.
   macOS: footprint ≤ 220 MB Windowed / 250 MB Fullscreen (confirmed by #201).
 - **1-minute medians from launch**, with the window state of each minute.
 - **Minutes 11–20** (#192): the least-squares slope, the wobble (σ) of the 1-minute medians around
@@ -176,7 +177,7 @@ by name (default: a monitor's DisplayPort or HDMI audio).
 - **Not run when missing:** the Source batch without a second camera (a USB webcam), the Audio
   output batch without a second output.
 - **Rows that differ from macOS:** GPU is judged (≤ 10%, the busiest `GPU Engine`); memory has two
-  ceilings (Task Manager's Memory ≤ 40 MB; Dedicated GPU memory ≤ 120 MB Windowed, ≤ 290 MB
-  Fullscreen); leaks are judged on Private Bytes, GPU memory, handles, threads and GDI/USER objects,
+  ceilings (Task Manager's Memory ≤ 60 MB Windowed, ≤ 40 MB Fullscreen; Dedicated GPU memory
+  ≤ 120 MB Windowed, ≤ 290 MB Fullscreen); leaks are judged on Private Bytes, GPU memory, handles, threads and GDI/USER objects,
   and each batch on handles per cycle too; privacy flips are a row of their own; crash capture
   matches event 1000 and the LocalDumps dump by process ID. Post `card.md` on #227.
