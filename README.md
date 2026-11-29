@@ -220,11 +220,16 @@ and the driver that scripts xReveal through its control channel (`XREVEAL_DRIVE=
 
 The workflow checks the tag isn't released yet and matches `Cargo.toml`. A tag that doesn't exist yet
 is created on the branch the run starts from (`main` by default); a tag you pushed yourself is built
-as it is. It then builds the
-`.dmg`, the macOS `.zip`, the Windows installer and the Windows `.zip`
+as it is. It then builds the `.dmg`, the macOS `.zip`, the Windows installer and the Windows `.zip`
 ([`.github/workflows/release.yml`](.github/workflows/release.yml)) and attaches them to a GitHub
 Release with that version's `CHANGELOG.md` section as its notes, plus `SHA256SUMS`. Locally:
 `scripts/package-macos.sh` or `scripts/package-windows.ps1` (output in `dist/`).
+
+**Draft** (a checkbox on the form; `-f draft=true` from a terminal): the release is saved unpublished,
+its notes prefilled with the `CHANGELOG.md` lines and, under them, GitHub's list of the pull requests
+merged since the last release. Edit them on the [Releases](https://github.com/pwn233/xReveal/releases)
+page and press **Publish release**. The app's update tip shows only the notes' `- ` lines, so keep
+those for people using xReveal; the generated list uses `* `.
 
 ## Licence
 
