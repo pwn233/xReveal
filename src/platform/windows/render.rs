@@ -186,9 +186,12 @@ impl Planes {
                 ArraySize: 1,
                 Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DYNAMIC,
+                // Filled with UpdateSubresource, not mapped: on the Windows PC that held about
+                // 1 MB less than a DYNAMIC texture written with MAP_WRITE_DISCARD, and its peaks
+                // while the Video format changed were 8 MB lower (#239).
+                Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                CPUAccessFlags: 0,
                 MiscFlags: 0,
             };
             let (mut texture, mut view) = (None, None);
@@ -361,13 +364,13 @@ impl Renderer {
             if f.pixel_format == PixelFormat::Mjpeg {
                 let decoded = mjpeg.decode(bytes).map_err(|e| windows::core::Error::new(MF_E_INVALIDMEDIATYPE, e))?;
                 let (w, h) = (decoded.width, decoded.height);
-                let planes = ensure_planes(device, planes, Layout::Ycbcr444, w, h)?;
+                let planes = ensure_planes(device, context, planes, Layout::Ycbcr444, w, h)?;
                 let row = w as usize * 3;
                 write_rows(context, &planes.textures[0], decoded.ycbcr, row, row, h as usize)?;
                 observe(flat::luma_grid(w as usize, h as usize, |x, y| decoded.ycbcr[y * row + x * 3]));
                 return Ok((w, h));
             }
-            let planes = ensure_planes(device, planes, layout(f.pixel_format), f.width, f.height)?;
+            let planes = ensure_planes(device, context, planes, layout(f.pixel_format), f.width, f.height)?;
             let (w, h) = (f.width as usize, f.height as usize);
             match f.pixel_format {
                 PixelFormat::Nv12 => {
@@ -387,14 +390,35 @@ impl Renderer {
 }
 
 /// The upload textures for `layout` at `w`×`h`, recreated only when that changes.
-fn ensure_planes<'a>(device: &ID3D11Device, planes: &'a mut Option<Planes>, layout: Layout, w: u32, h: u32) -> Result<&'a Planes> {
+///
+/// The old ones are handed back to the driver at once: left to it, the NVIDIA driver kept their
+/// memory and its upload memory for them for about 5 s, so a Video format change that passes
+/// layouts on the way (1080p NV12 → 1080p YUY2 → 720p NV12) held two or three sets at once,
+/// ~13 MB each at 1080p (#239).
+fn ensure_planes<'a>(device: &ID3D11Device, context: &ID3D11DeviceContext, planes: &'a mut Option<Planes>, layout: Layout, w: u32, h: u32) -> Result<&'a Planes> {
     if planes.as_ref().map(|p| p.key) != Some((layout, w, h)) {
+        if planes.take().is_some() {
+            trim(device, context);
+        }
         *planes = Some(Planes::new(device, layout, w, h)?);
     }
     Ok(planes.as_ref().expect("set above"))
 }
 
-/// Copies `rows` rows of `row_bytes` from `source` (with `pitch`) into a dynamic texture.
+/// Asks the driver to free what it keeps for released resources now. Trim needs nothing bound
+/// (`ClearState`); every draw binds all it uses again.
+fn trim(device: &ID3D11Device, context: &ID3D11DeviceContext) {
+    unsafe {
+        context.ClearState();
+        context.Flush();
+        if let Ok(dxgi) = device.cast::<IDXGIDevice3>() {
+            dxgi.Trim();
+        }
+    }
+}
+
+/// Copies `rows` rows of `row_bytes` from `source` (with `pitch`) into an upload texture. The
+/// driver copies straight from `source`, so there's no copy of ours in between.
 pub fn write_rows(
     context: &ID3D11DeviceContext,
     texture: &ID3D11Texture2D,
@@ -403,17 +427,19 @@ pub fn write_rows(
     row_bytes: usize,
     rows: usize,
 ) -> Result<()> {
-    unsafe {
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(texture, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-        let destination = mapped.pData as *mut u8;
-        for row in 0..rows {
-            let from = &source[row * pitch..row * pitch + row_bytes];
-            std::ptr::copy_nonoverlapping(from.as_ptr(), destination.add(row * mapped.RowPitch as usize), row_bytes);
-        }
-        context.Unmap(texture, 0);
+    // UpdateSubresource reads (rows - 1) × pitch + row_bytes bytes; it can't say it ran short.
+    if rows == 0 || source.len() < (rows - 1) * pitch + row_bytes {
+        return Err(windows::core::Error::from(MF_E_INVALIDMEDIATYPE));
     }
+    let area = D3D11_BOX { left: 0, top: 0, front: 0, right: texture_width(texture), bottom: rows as u32, back: 1 };
+    unsafe { context.UpdateSubresource(texture, 0, Some(&area), source.as_ptr().cast(), pitch as u32, 0) };
     Ok(())
+}
+
+fn texture_width(texture: &ID3D11Texture2D) -> u32 {
+    let mut desc = D3D11_TEXTURE2D_DESC::default();
+    unsafe { texture.GetDesc(&mut desc) };
+    desc.Width
 }
 
 /// A hardware device, or Microsoft's software renderer (WARP) where there is no GPU, e.g. on CI.
