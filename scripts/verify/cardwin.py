@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import threading
 import time
 import winreg
@@ -115,6 +116,18 @@ def wer_reports(pid, dumps):
 
 
 # --- speech and devices
+
+def has_terminal():
+    """Whether stdin is a console a person can type into. `isatty()` isn't enough: a run in the
+    background has `NUL` as stdin, and `NUL` is a character device, so `isatty()` is True."""
+    import msvcrt
+    try:
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError):
+        return False
+    mode = wintypes.DWORD()
+    return bool(kernel32.GetConsoleMode(wintypes.HANDLE(handle), ctypes.byref(mode)))
+
 
 def say(text):
     """Speaks `text` with System.Speech: the unplug/replug steps when there's no terminal."""
