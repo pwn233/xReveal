@@ -7,6 +7,9 @@
 # Pull requests that touch packaging build the assets too, as artifacts only, so the pipeline is
 # proven before a release needs it.
 name: Release
+# The Actions list names a release run by its tag ("Release v1.0.0", "(draft)" with Draft ticked);
+# a pull request's build keeps the pull request's title.
+run-name: ${{ github.event_name == 'workflow_dispatch' && format('Release {0}{1}', inputs.tag, inputs.draft && ' (draft)' || '') || github.event.pull_request.title }}
 
 on:
   workflow_dispatch:
