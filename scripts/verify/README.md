@@ -169,7 +169,9 @@ by name (default: a monitor's DisplayPort or HDMI audio).
   mouse by 0 to turn the display on and times the picture from the display coming on
   (`GUID_CONSOLE_DISPLAY_STATE`, which also judges "the display never turned off").
 - **Unplug/replug:** prompted on the terminal or, with no terminal, spoken (System.Speech), the
-  runner watching for the card in Plug and Play. A terminal means a console on stdin: a run in the
+  runner watching for the card in Plug and Play. The picture must be back within 7 s of the card
+  (5 s on macOS): Windows itself takes ~5 s to open the Reference card after a replug (#238). A
+  terminal means a console on stdin: a run in the
   background has `NUL` there, which `isatty()` takes for one.
 - **Not run when missing:** the Source batch without a second camera (a USB webcam), the Audio
   output batch without a second output.

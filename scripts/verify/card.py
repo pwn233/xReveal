@@ -111,7 +111,9 @@ LEAK_MB_H, COUNT_PER_H = 1.0, 10.0                         # #192
 LEAK_KB_CYCLE = 10.0                                       # #192, #197
 HANDLES_PER_CYCLE = 0.5                                    # #227 row 8 (Windows)
 FRAMES_MIN = 0.95                                          # #192: of the source rate
-WAKE_LIMIT, REPLUG_LIMIT = 10.0, 5.0                       # #197 (s)
+WAKE_LIMIT = 10.0                                             # #197 (s)
+# Windows needs ~5 s to open the Reference card after a replug, with or without xReveal (#238).
+REPLUG_LIMIT = 7.0 if WIN else 5.0                            # #197, #238 (s)
 BLOCKED_LIMIT, UNBLOCKED_LIMIT = 1.0, 3.0                  # #227 row 11 (s): privacy flips
 
 PASS, FAIL, NOT_RUN, INCONCLUSIVE, REPORTED = "✅", "❌", "not run", "inconclusive", "reported"
@@ -2144,7 +2146,7 @@ WIN_ROWS = [
     ("Rapid bursts", "no crash; ends in the state last asked for"),
     ("Sleep/wake", "picture back within 10 s, every cycle; memory after the wakes reported"),
     ("Privacy flips", "Camera off: Blocked within 1 s, on: picture back within 3 s; Microphone off: picture stays"),
-    ("Unplug/replug", "same card's picture back within 5 s, every cycle"),
+    ("Unplug/replug", "same card's picture back within 7 s, every cycle (Windows takes ~5 s to open it, #238)"),
     ("Launch/quit", "no Source busy; running.toml removed; setup.toml unchanged; What's new on every 10th"),
     ("Crash capture", "`last_run` crashed (panic; abort/native with event 1000); log names the evidence"),
     ("Display awake", "xreveal under DISPLAY in `powercfg /requests`; display never turned off in steps 1–5"),
