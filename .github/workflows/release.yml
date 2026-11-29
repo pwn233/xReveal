@@ -1,7 +1,9 @@
 # Release assets (docs/spec/v1.md §6). A release is made by hand: Actions › Release › Run workflow,
-# naming a `v*` tag that's already pushed (e.g. v1.0.0) and confirming with release@<tag>
-# (release@v1.0.0). The workflow builds that tag on both OSes and attaches the assets to a GitHub
-# Release. Pushing a tag publishes nothing.
+# enter the tag (e.g. v1.0.0), type RELEASE, and run. A tag that doesn't exist yet is created on the
+# commit the run starts from ("Use workflow from", main by default), if Cargo.toml there has that
+# version. The workflow builds the tag on both OSes and attaches the assets to a GitHub Release.
+# With "Draft" ticked, the release is saved unpublished, its notes prefilled, to edit and publish on
+# GitHub. Pushing a tag publishes nothing.
 # Pull requests that touch packaging build the assets too, as artifacts only, so the pipeline is
 # proven before a release needs it.
 name: Release
@@ -10,13 +12,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag to release, already pushed (e.g. v1.0.0)"
+        description: "Version tag to release (e.g. v1.0.0); created on this branch if it doesn't exist"
         required: true
         type: string
       confirm:
-        description: "Confirm: type release@<tag> (e.g. release@v1.0.0)"
+        description: "Type RELEASE to publish it"
         required: true
         type: string
+      draft:
+        description: "Draft: save it unpublished, with the notes prefilled to edit on GitHub"
+        required: false
+        default: false
+        type: boolean
   pull_request:
     paths:
       - ".github/workflows/release.yml"
@@ -39,6 +46,9 @@ jobs:
     outputs:
       sha: ${{ steps.version.outputs.sha }}
       version: ${{ steps.version.outputs.version }}
+    # Creating a missing tag needs write access.
+    permissions:
+      contents: write
     steps:
       - name: Confirm the release
         if: github.event_name == 'workflow_dispatch'
@@ -56,12 +66,12 @@ jobs:
               if [[ -n "$found" ]]; then
                 sed 's/^/- /' <<< "$found"
               else
-                echo "None yet. Push one: \`git tag v1.0.0 && git push origin v1.0.0\`"
+                echo "None yet. Enter the version in Cargo.toml (e.g. \`v1.0.0\`) and it's created on the branch you run from."
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           }
-          if [[ "$CONFIRM" != "release@$TAG" ]]; then
-            echo "::error::To publish $TAG, type release@$TAG in the confirmation box (got '$CONFIRM')"
+          if [[ "$CONFIRM" != "RELEASE" ]]; then
+            echo "::error::To publish $TAG, type RELEASE in the confirmation box (got '$CONFIRM')"
             exit 1
           fi
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$ ]]; then
@@ -69,15 +79,24 @@ jobs:
             tags
             exit 1
           fi
-          if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
-            echo "::error::There's no tag $TAG. Push it first: git tag $TAG && git push origin $TAG"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::$TAG already has a release (published, or a draft: delete the draft on GitHub to run again)"
             tags
             exit 1
           fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "::error::$TAG is already released"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
+            echo "Releasing the existing tag $TAG"
+            exit 0
+          fi
+          # No such tag yet: create it on the commit this run starts from, if that's the version.
+          version=$(gh api "repos/$GITHUB_REPOSITORY/contents/Cargo.toml?ref=$GITHUB_SHA" --jq .content | base64 -d | sed -n 's/^version = "\(.*\)"/\1/p' | head -n 1)
+          if [[ "${TAG#v}" != "$version" ]]; then
+            echo "::error::There's no tag $TAG, and Cargo.toml on $GITHUB_REF_NAME is version $version, so it wasn't created"
+            tags
             exit 1
           fi
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent
+          echo "Created tag $TAG on $GITHUB_REF_NAME at ${GITHUB_SHA:0:7}" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/checkout@v4
         with:
@@ -196,6 +215,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag }}
           VERSION: ${{ needs.check.outputs.version }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           awk -v v="$VERSION" '
             /^## / { on = ($2 == v) ; next }
@@ -205,9 +225,16 @@ jobs:
             echo "::error::CHANGELOG.md has no '## $VERSION' section with '- ' lines at $TAG"
             exit 1
           fi
+          # A draft gets GitHub's generated notes under the CHANGELOG lines (the pull requests merged
+          # since the last release), to trim before publishing. They're `* ` bullets, so the app's
+          # update tip, which shows the `- ` lines, still shows only the CHANGELOG's.
+          kind=()
+          if [[ "$DRAFT" == true ]]; then
+            kind+=(--draft)
+            { echo; gh api "repos/$GITHUB_REPOSITORY/releases/generate-notes" -f tag_name="$TAG" --jq .body; } >> notes.md
+          fi
           # A tag with a suffix (v1.1.0-beta.1) is a prerelease: never "latest", never offered (#145).
-          prerelease=()
-          [[ "$TAG" == *-* ]] && prerelease=(--prerelease)
+          [[ "$TAG" == *-* ]] && kind+=(--prerelease)
           # Checksums of every asset: xReveal's in-app update checks its download against them (#163).
           (cd assets && sha256sum -- * > SHA256SUMS)
           gh release create "$TAG" assets/* \
@@ -215,4 +242,7 @@ jobs:
             --verify-tag \
             --title "xReveal $VERSION" \
             --notes-file notes.md \
-            "${prerelease[@]}"
+            "${kind[@]}"
+          if [[ "$DRAFT" == true ]]; then
+            echo "Saved as a draft: edit its notes and publish it at https://github.com/$GITHUB_REPOSITORY/releases" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
