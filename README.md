@@ -212,13 +212,15 @@ and the driver that scripts xReveal through its control channel (`XREVEAL_DRIVE=
 
 ### Make a release
 
-1. Push a tag matching the version in `Cargo.toml`, e.g. `git tag v1.0.0 && git push origin v1.0.0`.
-   Pushing a tag publishes nothing on its own.
-2. In GitHub, open Actions › Release › Run workflow. Enter the tag (`v1.0.0`) and confirm with
-   `release@` and the tag (`release@v1.0.0`). From a terminal:
-   `gh workflow run release.yml -f tag=v1.0.0 -f confirm=release@v1.0.0`.
+1. Set the version in `Cargo.toml` and give it a `## x.y.z` section in `CHANGELOG.md`, on `main`.
+2. In GitHub, open [Actions › Release](https://github.com/pwn233/xReveal/actions/workflows/release.yml)
+   › **Run workflow**. Enter the tag (`v1.0.0`), type `RELEASE` in the confirmation box, and click
+   **Run workflow**. From a terminal:
+   `gh workflow run release.yml -f tag=v1.0.0 -f confirm=RELEASE`.
 
-The workflow checks the tag exists, isn't released yet and matches `Cargo.toml`. It then builds the
+The workflow checks the tag isn't released yet and matches `Cargo.toml`. A tag that doesn't exist yet
+is created on the branch the run starts from (`main` by default); a tag you pushed yourself is built
+as it is. It then builds the
 `.dmg`, the macOS `.zip`, the Windows installer and the Windows `.zip`
 ([`.github/workflows/release.yml`](.github/workflows/release.yml)) and attaches them to a GitHub
 Release with that version's `CHANGELOG.md` section as its notes, plus `SHA256SUMS`. Locally:
