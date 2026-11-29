@@ -91,10 +91,17 @@ fn main() {
                     setup::WindowMode::Borderless => window.on_next_frame(|window, cx| app::set_borderless(window, true, None, std::time::Duration::ZERO, cx)),
                     setup::WindowMode::Windowed => {}
                 }
+                // Closing the window (its close button, Alt+F4) quits, saving the setup on the way
+                // out (#235). The quit starts while the window is still open: once it has gone, so
+                // has XReveal, and with it the quit handler that saves and ends the run marker.
+                window.on_window_should_close(cx, |_, cx| {
+                    cx.quit();
+                    false
+                });
             })
             .expect("the main window was just opened");
 
-        // Closing the window (its close button, Alt+F4) quits, saving the setup on the way out.
+        // If the window goes some other way, quit anyway.
         let main = window.window_id();
         cx.on_window_closed(move |cx, id| {
             if id == main {
