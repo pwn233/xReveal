@@ -27,6 +27,65 @@ const CLOSE_AFTER: Duration = Duration::from_millis(300);
 const RING_SPEED: f32 = 1. / 0.7;
 /// How quickly the ring closes on the real progress (per second, exponential).
 const RING_EASE: f32 = 6.;
+/// The refresh icon's speed while checking, in turns per second.
+const SPIN_SPEED: f32 = 1. / 0.7;
+/// The last part of a turn, over which the icon slows to a stop.
+const SPIN_TAIL: f32 = 0.25;
+
+/// The refresh icon's spin while checking: it turns at [`SPIN_SPEED`] for as long as the check
+/// runs, then finishes the turn, slowing over the last [`SPIN_TAIL`] to stop upright. It always
+/// makes at least one whole turn, so an answer that comes back at once still reads as a check.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Spin {
+    started: Option<std::time::Instant>,
+    /// The turn it stops on, once the check is over.
+    stop_at: Option<f32>,
+}
+
+impl Spin {
+    /// Moves on to `now`, after whether a check is running. Returns how far round to draw the icon,
+    /// in turns, while it's spinning; `None` when it's at rest.
+    pub fn step(&mut self, checking: bool, now: std::time::Instant) -> Option<f32> {
+        let started = match self.started {
+            Some(at) => at,
+            None if checking => *self.started.insert(now),
+            None => return None,
+        };
+        let turned = SPIN_SPEED * now.duration_since(started).as_secs_f32();
+        // Checking (again, if a stop was planned but the slowdown hasn't begun): keep turning.
+        if checking && self.stop_at.is_none_or(|stop| turned <= stop - SPIN_TAIL) {
+            self.stop_at = None;
+            return Some(turned);
+        }
+        // The check is over: stop on the next whole turn, one more when this one's too near its end
+        // to slow down smoothly. Speed is the same up to the tail, so the slowdown starts seamlessly.
+        let stop_at = *self.stop_at.get_or_insert_with(|| {
+            let next = turned.ceil().max(1.);
+            if next - turned < SPIN_TAIL { next + 1. } else { next }
+        });
+        let tail_from = stop_at - SPIN_TAIL;
+        if turned <= tail_from {
+            return Some(turned);
+        }
+        // Over the tail it eases out (quadratic), from full speed to rest.
+        let x = (turned - tail_from) / (2. * SPIN_TAIL);
+        if x >= 1. {
+            *self = Spin::default();
+            return None;
+        }
+        Some(stop_at - SPIN_TAIL * (1. - x).powi(2))
+    }
+
+    /// A spin from the press of the refresh button.
+    pub fn started(now: std::time::Instant) -> Self {
+        Spin { started: Some(now), stop_at: None }
+    }
+
+    /// Still spinning: a check running, or the turn after one finishing.
+    pub fn spinning(&self) -> bool {
+        self.started.is_some()
+    }
+}
 
 /// The download ring as drawn: it eases after the real progress, never faster than
 /// [`RING_SPEED`], and fills the whole way before the button turns into Restart.
@@ -98,23 +157,23 @@ impl SettingsDrawer {
         let downloading = ring.step(real, done, std::time::Instant::now());
         let ready = done && !ring.finishing() && downloading.is_none();
         self.update_ring.set(ring);
-        let (icon, colour) = match (&offer, checking) {
-            (Some(_), _) if ready => (IconName::RotateCw, pal.accent),
-            (Some(_), _) => (IconName::Download, pal.accent),
-            (None, true) => (IconName::LoaderCircle, pal.muted),
-            (None, false) => (IconName::RefreshCw, pal.muted),
+        // The refresh icon spins through a check, and finishes its turn after one (no offer only).
+        let mut spin = self.update_spin.get();
+        let turned = if offer.is_none() { spin.step(checking, std::time::Instant::now()) } else { None };
+        if offer.is_some() {
+            spin = Spin::default();
+        }
+        self.update_spin.set(spin);
+        let (icon, colour) = match &offer {
+            Some(_) if ready => (IconName::RotateCw, pal.accent),
+            Some(_) => (IconName::Download, pal.accent),
+            None => (IconName::RefreshCw, pal.muted),
         };
         let bounds = self.lock_bounds.clone();
         let tip = self.update_tip_open.then(|| self.lock_bounds.borrow().get(KEY).copied()).flatten().map(|(anchor, window)| {
             lock::bubble(KEY, self.update_tip(cx), TIP_WIDTH, anchor, window, self.update_tip_closing)
         });
-        let icon = Icon::new(icon).size_3p5().text_color(colour);
-        // While checking, the icon breathes.
-        let icon: AnyElement = if checking {
-            icon.with_animation("update-checking", Animation::new(Duration::from_millis(900)).repeat().with_easing(pulsating_between(0.35, 1.)), |icon, t| icon.opacity(t)).into_any_element()
-        } else {
-            icon.into_any_element()
-        };
+        let icon = Icon::new(icon).size_3p5().text_color(colour).when_some(turned, |icon, turned| icon.rotate(radians(turned * std::f32::consts::TAU)));
         div()
             .id(KEY)
             .relative()
@@ -129,7 +188,20 @@ impl SettingsDrawer {
             .when(ready, |d| d.bg(pal.accent_fill).border_1().border_color(pal.accent_line))
             .child(icon)
             .children(downloading.map(|(fraction, moving)| progress_ring(fraction, moving, pal.accent, pal.line)))
-            .child(canvas(move |b, window, _| bounds.borrow_mut().insert(KEY, (b, window.viewport_size().width)), |_, _, _, _| {}).absolute().inset_0())
+            .child(
+                canvas(
+                    move |b, window, _| {
+                        // Spinning: draw again next frame until it comes to rest.
+                        if turned.is_some() {
+                            window.request_animation_frame();
+                        }
+                        bounds.borrow_mut().insert(KEY, (b, window.viewport_size().width))
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
             .on_hover(cx.listener(|this, hovering: &bool, _, cx| {
                 this.update_hover.0 = *hovering;
                 this.update_hover_changed(cx);
@@ -144,7 +216,12 @@ impl SettingsDrawer {
                     this.update_ring.set(Ring::started());
                     cx.emit(DrawerEvent::DownloadUpdate);
                 }
-                (None, _) if this.model.update_check != Check::Checking => cx.emit(DrawerEvent::CheckNow),
+                // Not again while the last check's turn is still finishing.
+                (None, _) if this.model.update_check != Check::Checking && !this.update_spin.get().spinning() => {
+                    // The spin starts from the press, even when the answer is back before the next frame.
+                    this.update_spin.set(Spin::started(std::time::Instant::now()));
+                    cx.emit(DrawerEvent::CheckNow);
+                }
                 (None, _) => {}
             }))
             .children(tip)
@@ -319,8 +396,66 @@ fn progress_ring(fraction: Option<f32>, moving: bool, fill: Hsla, track: Hsla) -
 
 #[cfg(test)]
 mod tests {
-    use super::{RING_SPEED, Ring};
+    use super::{RING_SPEED, Ring, SPIN_SPEED, Spin};
     use std::time::{Duration, Instant};
+
+    /// Steps `spin` every 1/60 s from `start`, checking for the first `checking_for` seconds, until
+    /// it comes to rest; returns each frame's turn.
+    fn spin_frames(mut spin: Spin, start: Instant, checking_for: f32) -> Vec<f32> {
+        let mut turns = Vec::new();
+        for i in 0..600 {
+            let t = i as f32 / 60.;
+            match spin.step(t < checking_for, start + Duration::from_secs_f32(t)) {
+                Some(turn) => turns.push(turn),
+                None if t >= checking_for => return turns,
+                None => {}
+            }
+        }
+        panic!("never came to rest");
+    }
+
+    /// Checks the spin turns forward smoothly, never faster than its speed, and stops upright.
+    fn assert_smooth(turns: &[f32]) {
+        for pair in turns.windows(2) {
+            assert!(pair[1] >= pair[0], "never turns back");
+            assert!(pair[1] - pair[0] <= SPIN_SPEED / 60. + 1e-4, "never faster than its speed");
+        }
+        let last = *turns.last().unwrap();
+        assert!((last - last.round()).abs() < 0.01, "comes to rest upright: {last}");
+    }
+
+    #[test]
+    fn an_answer_at_once_still_spins_one_whole_turn() {
+        let turns = spin_frames(Spin::started(Instant::now()), Instant::now(), 0.);
+        assert_smooth(&turns);
+        assert!((turns.last().unwrap() - 1.).abs() < 0.01, "one turn");
+        let seconds = turns.len() as f32 / 60.;
+        assert!((0.7..1.2).contains(&seconds), "takes a moment, not a frame: {seconds} s");
+    }
+
+    #[test]
+    fn a_slow_check_keeps_spinning_then_finishes_its_turn() {
+        let turns = spin_frames(Spin::default(), Instant::now(), 2.);
+        assert_smooth(&turns);
+        // 2 s at its speed is 2.86 turns, too near 3 to slow down in time: it stops on 4.
+        assert!((turns.last().unwrap() - 4.).abs() < 0.01, "stopped on {}", turns.last().unwrap());
+    }
+
+    #[test]
+    fn slows_down_at_the_end() {
+        let turns = spin_frames(Spin::started(Instant::now()), Instant::now(), 0.);
+        let n = turns.len();
+        let first = turns[1] - turns[0];
+        let last = turns[n - 1] - turns[n - 2];
+        assert!(last < first / 3., "eases out: {first} then {last}");
+    }
+
+    #[test]
+    fn at_rest_with_no_check() {
+        let mut spin = Spin::default();
+        assert_eq!(spin.step(false, Instant::now()), None);
+        assert!(!spin.spinning());
+    }
 
     /// Steps `ring` every 1/60 s until it stops moving, at most `limit` steps; returns how many.
     fn run(ring: &mut Ring, downloading: Option<Option<f32>>, ready: bool, start: Instant, limit: usize) -> usize {
