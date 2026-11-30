@@ -2,6 +2,11 @@
 
 Each version's section is what xReveal shows in **What's new** after updating to it, and the body of its GitHub release. Keep it short, one line per change, in plain words.
 
+## 0.1.2 – 2026-11-30
+
+- The refresh button spins while it checks for updates, so you can see it working.
+- New on macOS: install with one Terminal line, without the "Apple could not verify" warning (see the README).
+
 ## 0.1.1 – 2026-11-30
 
 - Small fixes and improvements.
