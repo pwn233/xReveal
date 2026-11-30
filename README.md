@@ -79,12 +79,23 @@ The machines: a desktop PC (Ryzen 7 5800X, RTX 3060 Ti, Windows 11, a 3440×1440
 Download the latest release from [GitHub Releases](https://github.com/pwn233/xReveal/releases/latest).
 xReveal isn't signed with a paid certificate yet, so each OS asks you to confirm it once.
 
-**macOS** (Apple silicon, macOS 12 or later): open `xReveal-…-macos-arm64.dmg` and drag xReveal into
-Applications, or unzip the `.zip`. The first time you open it, macOS says it can't check the app:
+**macOS** (Apple silicon, macOS 12 or later): paste this into Terminal:
+```sh
+curl -fsSL https://raw.githubusercontent.com/pwn233/xReveal/main/scripts/install.sh | bash
+```
+It downloads the latest release, checks it against the release's checksums and signature, puts it in
+Applications, and opens it, with no "Apple could not verify" warning: macOS only shows that for apps
+downloaded through a browser. Run it again any time to reinstall. Allow Camera and Microphone when
+xReveal asks: macOS treats a capture card as a camera, and its sound as a microphone. You can skip the
+sound and play without it.
+
+Or download it yourself: open `xReveal-…-macos-arm64.dmg` and drag xReveal into Applications, or
+unzip the `.zip`. The first time you open it, macOS says it can't check the app:
 1. Click **Done** (or Cancel).
 2. Open **System Settings › Privacy & Security**, scroll down, and click **Open Anyway** next to xReveal.
-3. Confirm with **Open**. Allow Camera and Microphone when xReveal asks: macOS treats a capture card as
-   a camera, and its sound as a microphone. You can skip the sound and play without it.
+3. Confirm with **Open**, then allow Camera and Microphone as above.
+
+Or, instead of steps 1–3, run `xattr -dr com.apple.quarantine /Applications/xReveal.app` in Terminal.
 
 Every release is signed with the same certificate, so updates keep your Camera and Microphone access.
 
