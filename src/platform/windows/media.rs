@@ -4,9 +4,9 @@
 //! a video file (sync, used by the CI tests with the synthetic clips in `tests/clips/`), so format
 //! negotiation and decoding are exercised on CI without a card.
 //!
-//! Tracer bullet: the first capture device, preferring 1280x720 @ 60 in NV12 or YUY2. Compressed
-//! native formats are decoded by Media Foundation for now; xReveal's own MJPEG decoder (zune-jpeg)
-//! replaces that in the "Windows MJPEG decode" slice.
+//! NV12 and YUY2 arrive as they are. MJPEG, used only when the chosen Video format has no
+//! uncompressed form (§2.4), arrives compressed and the video thread decodes it with xReveal's own
+//! `zune-jpeg` decoder (§3.2).
 
 use std::sync::{Arc, Mutex};
 

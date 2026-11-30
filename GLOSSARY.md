@@ -69,13 +69,13 @@ _Avoid_: sidebar, settings window, overlay menu
 A sideways two-finger swipe on a trackpad (or Magic Mouse) that pulls the Settings drawer in or pushes it away: fingers moving away from the drawer's side open it, fingers moving toward it close it. On by default; it can be turned off.
 _Avoid_: gesture, swipe (alone)
 
-**Welcome screen**
-The centred screen shown on the very first launch, when there is no Remembered setup yet, where the user picks a Source.
-_Avoid_: onboarding, setup wizard
+**Access screen**
+On macOS, the screen shown before any picture until Camera access is given and Microphone access is given or skipped: two cards, Camera (needed) and Microphone (optional), each with its own button. Windows has no prompt; when its camera switch is off, the Blocked screen says so instead.
+_Avoid_: welcome screen, onboarding, permission dialog
 
-**Card-not-found picker**
-The smaller picker shown at launch when the Remembered setup's Source isn't plugged in. It waits for the user's click.
-_Avoid_: error screen, welcome screen
+**No-input screen**
+The centred screen shown when no Source is on screen: "No input selected" (None was chosen, or there was nothing to show at the first launch), or "<input> isn't connected" when the Remembered setup's Source isn't plugged in at launch. Nothing starts by itself; the Source is chosen in the Settings drawer.
+_Avoid_: welcome screen, card-not-found picker, error screen
 
 **No-signal screen**
 The black screen with a centred message that xReveal shows when no frame has arrived from the Source for a second. It goes away by itself when frames return. A picture that is merely black (a loading screen, a card's own blank output) is shown as it is, not as a No-signal screen.
@@ -90,7 +90,7 @@ The last picture, dimmed, with a "waiting for it" message, shown when the Source
 _Avoid_: disconnected error
 
 **Stats overlay**
-A small corner readout, toggled by a key, showing how long frames take from the Source to the screen, the real frame rate, dropped frames and the active Video format. Off by default.
+A small corner readout, toggled by F3, showing how long frames take from the Source to the screen, the real frame rate, dropped frames and the active Video format. Off by default. The app calls it the **performance box**.
 _Avoid_: debug overlay, FPS counter
 
 **Audio route**
@@ -108,7 +108,7 @@ The notes for the version just installed, shown once on the first launch after x
 _Avoid_: changelog popup, release notes (alone)
 
 **Update available**
-A newer xReveal release that xReveal has found by asking GitHub, at most once a day and only while **Check for updates** is on. The drawer then offers its notes and an **Update** button, which opens that release's download page.
+A newer xReveal release that xReveal has found by asking GitHub, at most once a day and only while **Check for updates** is on. The update button at the foot of the drawer's tab rail then offers its notes; pressing it downloads that release inside xReveal, checks it, and restarts into it.
 _Avoid_: auto-update, new version (alone)
 
 ## Relationships
@@ -120,4 +120,5 @@ _Avoid_: auto-update, new version (alone)
 ## Flagged ambiguities
 
 - "Profile" was first used for a saved setup. Resolved as **Remembered setup**: there is one, and named profiles are out of scope.
+- "Welcome screen" and "Card-not-found picker" named the first-launch and missing-card pickers. Both were dropped in [#83](https://github.com/pwn233/xReveal/issues/83): what shows now is the **Access screen** (macOS) and the **No-input screen**.
 - "Scale ratio" was used for the on-screen shape. Resolved as **Target ratio**. How the picture is fitted into it is a separate term: **Fill mode**.

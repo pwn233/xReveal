@@ -103,8 +103,8 @@ pub struct SourceInfo {
 }
 
 /// What to show when there is no Remembered setup yet: the first card (or any device), at its
-/// default Video format. Returns the Source's index, the choice and the native format to open.
-/// Replaced by the Welcome screen and the Remembered setup in their own slices.
+/// default Video format (docs/spec/v1.md §2.1: there's no picker page, #83). Returns the Source's
+/// index, the choice and the native format to open.
 pub fn initial_pick(sources: &[SourceInfo]) -> Option<(usize, VideoFormat, NativeFormat)> {
     let index = sources.iter().position(|s| s.external).or((!sources.is_empty()).then_some(0))?;
     let choice = default_choice(&sources[index].formats)?;
@@ -117,8 +117,8 @@ pub fn initial_pick(sources: &[SourceInfo]) -> Option<(usize, VideoFormat, Nativ
 pub enum LaunchPick {
     /// Show this Source (index) at this Video format.
     Show(usize, VideoFormat),
-    /// The remembered Source isn't plugged in: the Card-not-found picker waits for a click
-    /// (docs/spec/v1.md §2.1). Holds its name.
+    /// The remembered Source isn't plugged in: the No-input screen says so and waits for a choice
+    /// in Source › Input (docs/spec/v1.md §2.1). Holds its name.
     NotConnected(String),
     /// Nothing to show.
     Nothing,
@@ -147,7 +147,7 @@ pub fn launch_pick(sources: &[SourceInfo], remembered: Option<(&SourceIdentity, 
 pub enum SourceMatch {
     /// Index into the available Sources.
     Found(usize),
-    /// Show the Card-not-found picker.
+    /// Not recognised: show the No-input screen ("<input> isn't connected").
     Ask,
 }
 

@@ -5,7 +5,7 @@
 pub enum Access {
     #[default]
     Granted,
-    /// Never asked: the Welcome screen explains, then asks.
+    /// Never asked: the Access screen (macOS) explains, then asks.
     NotAsked,
     Denied,
 }

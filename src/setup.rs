@@ -364,7 +364,7 @@ impl Setup {
 #[derive(Debug, PartialEq)]
 pub enum Loaded {
     Setup(Box<Setup>),
-    /// No setup yet: the Welcome screen.
+    /// No setup yet: the first launch (docs/spec/v1.md §2.1).
     FirstRun,
     /// The file couldn't be read; it was renamed to `setup.toml.bad`. Start as on first run and
     /// say so (`notice`).
@@ -473,7 +473,7 @@ pub fn save(path: &Path, setup: &Setup) -> io::Result<()> {
 pub struct Store {
     path: Option<PathBuf>,
     pub setup: Setup,
-    /// No setup was found: the first launch (the Welcome screen, once it exists).
+    /// No setup was found: the first launch (docs/spec/v1.md §2.1).
     pub first_run: bool,
     /// Shown once when a broken file had to be set aside.
     pub notice: Option<String>,

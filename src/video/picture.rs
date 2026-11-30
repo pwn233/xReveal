@@ -80,7 +80,7 @@ impl TargetRatio {
         ("32:9", TargetRatio(32.0 / 9.0)),
     ];
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "the Custom Target ratio in the Settings drawer (its own slice)"))]
+    #[cfg_attr(not(test), expect(dead_code, reason = "tests only: the drawer's Custom slider sets the ratio directly"))]
     pub fn custom(width: f64, height: f64) -> Self {
         Self(width / height)
     }

@@ -179,7 +179,7 @@ pub struct XReveal {
     /// This version's What's new shows (#144): updated since it was last seen. The handle is its
     /// notes' scroll position, shared with the overlay window's copy on Windows.
     whats_new: Option<ScrollHandle>,
-    /// A broken `setup.toml` was set aside: said once, over the Welcome screen.
+    /// A broken `setup.toml` was set aside: said once, as a one-line notice.
     notice: Option<String>,
     /// The last run didn't end cleanly (docs/spec/v1.md §2.11): the note about it, until it goes.
     /// How the last run ended, for the driver's `state`: "clean", "not_clean" or "crashed".

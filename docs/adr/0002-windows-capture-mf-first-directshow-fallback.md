@@ -11,4 +11,6 @@ xReveal supports capture cards as widely as possible: every driver-free UVC/UAC 
 
 - Two Windows capture backends to maintain behind one Source interface. DirectShow-only cards may also need a DirectShow audio path, because `cpal` can't reach a DirectShow audio pin.
 
+**Status (v0.1.1):** Media Foundation capture is built. The DirectShow capture fallback isn't built yet, because no card has needed it: Media Foundation lists every format of the Reference card ([#46](https://github.com/pwn233/xReveal/issues/46), [#48](https://github.com/pwn233/xReveal/issues/48)). DirectShow is used only for the Device settings window (spec §3.1).
+
 Decided in [Which capture cards does v1 support: UVC/UAC only, or driver-based cards too?](https://github.com/pwn233/xReveal/issues/12).
