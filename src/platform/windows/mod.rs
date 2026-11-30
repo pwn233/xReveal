@@ -109,7 +109,7 @@ impl VideoPipeline {
     }
 
     /// Shows the remembered Source, as at launch (docs/spec/v1.md §2.1). With nothing remembered,
-    /// the first card; when the remembered one isn't plugged in, nothing (the picker waits).
+    /// the first card; when the remembered one isn't plugged in, nothing (the No-input screen waits).
     pub fn show_launch(&mut self, remembered: Option<(&SourceIdentity, Option<VideoFormat>)>) {
         match source::launch_pick(&self.sources, remembered) {
             LaunchPick::Show(index, choice) => {
@@ -181,7 +181,7 @@ impl VideoPipeline {
         Ok(())
     }
 
-    /// Stops showing anything and forgets the wanted Source (Reset all: back to the picker).
+    /// Stops showing anything and forgets the wanted Source ("None" in Source › Input).
     pub fn forget(&mut self) {
         self.release();
         self.wanted = None;

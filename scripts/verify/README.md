@@ -1,15 +1,18 @@
-# Samplers for the verification runs
+# Verification runs
 
-External samplers for xReveal's CPU, GPU, memory, handles and threads (#207, decided in #191). Each
-writes one CSV row every 5 s, starts before xReveal, keeps going after it exits, and needs no admin.
-When stopped, each writes `summary.md` in the format of the first Windows baseline (#194).
+The verification cards' runner and its external samplers. The samplers track xReveal's CPU, GPU,
+memory, handles and threads (#207, decided in #191). Each writes one CSV row every 5 s, starts
+before xReveal, keeps going after it exits, and needs no admin. When stopped, each writes
+`summary.md` in the format of the first Windows baseline (#194).
 
 | File | What it does |
 |---|---|
 | `sample-windows.ps1` | Windows sampler: `typeperf` on `Process V2`, `GPU Engine` and `GPU Process Memory`. `-Analyze <folder>` writes the summary again. |
 | `sample-macos.py` | macOS sampler: `proc_pid_rusage`, `proc_pidinfo`, the IORegistry GPU counter, `footprint` at the start and end. `--analyze <folder>` writes the summary again. |
 | `analyze.py` | The summary for a folder from either OS. `sample-macos.py` uses it; on Windows, `sample-windows.ps1` has the same rules in PowerShell so the PC needs no Python. Change both together. |
-| `card-macos.py` | The macOS verification card (#220): runs its steps in order, judges its 14 rows and writes the run folder (#222). |
+| `card.py` | The verification card's runner on either OS (macOS #220, Windows #227): runs its steps in order, judges its rows and writes the run folder (#222). See [The card runner](#the-card-runner). |
+| `cardwin.py` | The Windows side of `card.py`: processes and GDI/USER objects, display and sleep/wake, privacy switches, devices, WER crash reports, the elevated helper, speech. |
+| `card-macos.py` | `card.py`'s old name on the Mac; it runs `card.py`. |
 
 ## Before a run, on either OS
 
@@ -72,7 +75,8 @@ video pass's `MTLCommandBuffer` GPU time over the last 5 s, within 0.15 points o
 - **Memory ceilings** (spec §4, #195): the highest 1-minute median in each state over the whole run.
   Windows: private working set ≤ 60 MB Windowed / 40 MB Fullscreen, dedicated GPU memory ≤ 120 MB
   Windowed / 290 MB Fullscreen.
-  macOS: footprint ≤ 220 MB Windowed / 250 MB Fullscreen (confirmed by #201).
+  macOS: footprint ≤ 290 MB Windowed (covering the UI animating, #220) / 250 MB Fullscreen
+  (confirmed by #201).
 - **1-minute medians from launch**, with the window state of each minute.
 - **Minutes 11–20** (#192): the least-squares slope, the wobble (σ) of the 1-minute medians around
   the line, and max − min. *Settled by minute 10* means a slope under 6 MB/h and minutes 11 and 20

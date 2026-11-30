@@ -13,7 +13,7 @@ Inside that surface, xReveal draws with the **native APIs: Metal on macOS and Di
 ## Consequences
 
 - Two platform-specific presentation paths to maintain (macOS and Windows).
-- On Windows, a child video window sits on top of GPUI's UI in the same window, so the settings overlay needs its own answer (ticket "How does the settings UI appear over the picture on Windows?").
+- On Windows, a child video window sits on top of GPUI's UI in the same window, so the settings overlay needs its own answer (ticket "How does the settings UI appear over the picture on Windows?"). Answered in [#19](https://github.com/pwn233/xReveal/issues/19) and [#48](https://github.com/pwn233/xReveal/issues/48): the drawer and the other overlays are transparent GPUI windows of their own (spec §3.5).
 - The video shader (colour correction, Picture adjustments, Smart stretch) exists in two languages, MSL and HLSL, which must stay in step.
 
 Research: [GPUI video rendering](https://github.com/pwn233/xReveal/blob/research/gpui-video/docs/research/gpui-video.md). Decided in [Does the picture render inside GPUI or in a native GPU surface?](https://github.com/pwn233/xReveal/issues/9).

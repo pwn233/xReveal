@@ -86,7 +86,7 @@ Applications, or unzip the `.zip`. The first time you open it, macOS says it can
 3. Confirm with **Open**. Allow Camera and Microphone when xReveal asks: macOS treats a capture card as
    a camera, and its sound as a microphone. You can skip the sound and play without it.
 
-After an update macOS may ask for Camera and Microphone again.
+Every release is signed with the same certificate, so updates keep your Camera and Microphone access.
 
 **Windows** (64-bit): run `xReveal-…-windows-x64-setup.exe`. It installs for you only, without admin,
 into `%LOCALAPPDATA%\Programs\xReveal`, and adds xReveal to the Start menu. Or unzip the portable `.zip`
