@@ -298,6 +298,8 @@ pub struct SettingsDrawer {
     update_tip_closing: bool,
     /// The download ring as shown, easing after the real progress (`update_button::Ring`).
     update_ring: std::cell::Cell<update_button::Ring>,
+    /// The refresh icon's spin through a check (`update_button::Spin`).
+    update_spin: std::cell::Cell<update_button::Spin>,
     update_tip_close: Option<Task<()>>,
     /// Where the update tip's notes are scrolled to, for their fades.
     update_notes_scroll: ScrollHandle,
@@ -409,6 +411,7 @@ impl SettingsDrawer {
             update_tip_open: false,
             update_tip_closing: false,
             update_ring: Default::default(),
+            update_spin: Default::default(),
             update_tip_close: None,
             update_notes_scroll: ScrollHandle::new(),
             hovered_lock: None,
