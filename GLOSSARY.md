@@ -69,6 +69,10 @@ _Avoid_: sidebar, settings window, overlay menu
 A sideways two-finger swipe on a trackpad (or Magic Mouse) that pulls the Settings drawer in or pushes it away: fingers moving away from the drawer's side open it, fingers moving toward it close it. On by default; it can be turned off.
 _Avoid_: gesture, swipe (alone)
 
+**Stay awake**
+A setting, off by default, that keeps the screen and the computer from going to sleep for as long as xReveal is open, even when no picture is showing. Closing the lid or choosing Sleep still sleeps the computer. Without it, xReveal keeps only the screen awake, and only while the picture shows.
+_Avoid_: caffeinate, keep-alive, no sleep
+
 **Access screen**
 On macOS, the screen shown before any picture until Camera access is given and Microphone access is given or skipped: two cards, Camera (needed) and Microphone (optional), each with its own button. Windows has no prompt; when its camera switch is off, the Blocked screen says so instead.
 _Avoid_: welcome screen, onboarding, permission dialog
