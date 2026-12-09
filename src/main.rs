@@ -8,6 +8,7 @@ mod crash;
 mod drawer;
 mod log;
 mod drive;
+mod performance_box;
 mod permission;
 mod platform;
 mod report;

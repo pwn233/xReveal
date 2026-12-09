@@ -23,7 +23,7 @@ pub use nav::bind_keys;
 
 use crate::audio::AudioModel;
 use crate::permission::{Access, Privacy};
-use crate::setup::{Accent, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
+use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
 use crate::source::{self, SourceIdentity, SourceInfo, VideoFormat};
 use crate::theme::{self, mono_family};
 use crate::video::picture::{Adjustments, Choice, ColourRange, ColourSpace, FillMode, PictureSettings, TargetRatio};
@@ -228,7 +228,15 @@ pub mod hints {
     pub const STATS_OPACITY: &str = "How much of the game shows through the box";
     pub const DENSITY: &str = "How tightly the settings are packed";
     pub const STATS: &str = "Live timing over the picture. Click a corner to show it there, or the middle to hide it. F3 shows or hides it too.";
+    pub const STATS_STYLE: &str = "How much the box says. One line is the quietest; Table lists everything.";
     pub const STATS_SHOWS: &str = "What the box lists";
+    /// Display › Performance box › Shows, each item and what it means (#257).
+    pub const STATS_ITEMS: [(&str, &str); 4] = [
+        ("Lag", "How far the picture trails the console, and how much of that is xReveal"),
+        ("Frame rate", "Pictures per second reaching your screen"),
+        ("Hiccups", "Frames skipped or shown late in the last minute"),
+        ("Picture", "What the card sends: size, frame rate and device"),
+    ];
     pub const RANGE: &str = "Match your console's RGB range. Blacks look grey? Choose Limited, or set your console to Full.";
     pub const SPACE: &str = "The picture's colour formula. Auto picks BT.709 for HD pictures.";
     pub const BRIGHTNESS: &str = "Lifts or lowers the whole picture";
@@ -819,20 +827,22 @@ impl SettingsDrawer {
         }
     }
 
-    /// The performance box: on or off, which corner, and what it lists (one section).
+    /// The performance box: on or off, which corner, its style and what it lists (one section).
     fn stats_settings(&self, cx: &mut Context<Self>) -> AnyElement {
         let stats = self.model.stats;
         let placement = self.stats_placement(cx);
         let mut section = div().flex().flex_col().gap(px(theme::spacing().gap)).child(setting("Performance box", hints::STATS, placement));
         if stats.shown {
+            let style = chips(
+                "stats-style",
+                &BoxStyle::ALL.map(BoxStyle::label),
+                BoxStyle::ALL.iter().position(|s| *s == stats.style).unwrap_or(0),
+                cx.listener(|this, i: &usize, _, cx| this.set_stats(StatsBox { style: BoxStyle::ALL[*i], ..this.model.stats }, cx)),
+            );
+            section = section.child(setting("Style", hints::STATS_STYLE, style));
             let shows = checkboxes(
                 "stats-shows",
-                &[
-                    ("Latency", "Capture to screen, and xReveal's share of it"),
-                    ("Frame rate", "Frames per second actually arriving"),
-                    ("Dropped frames", "Frames that came late or never arrived"),
-                    ("Video format", "Resolution, frame rate and pixel format on screen"),
-                ],
+                &hints::STATS_ITEMS,
                 &[stats.latency, stats.fps, stats.frames, stats.format],
                 nav::switch_cursor("Shows"),
                 cx.listener(|this, i: &usize, _, cx| this.set_stats(this.model.stats.flip(*i), cx)),
