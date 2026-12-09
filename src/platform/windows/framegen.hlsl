@@ -109,15 +109,21 @@ float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, 
     float2 v = f.xy;
     float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
     conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
-    float3 a = fetch_a(src - t * v, size);
-    float3 b = fetch_b(src + (1.0 - t) * v, size);
-    if (raw) return lerp(a, b, t);
-    // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
-    float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
-    float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
     // A pixel that didn't change (HUD, text over a moving world): no warp.
     float still = 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03);
-    float3 o = lerp(blend, warped, conf * (1.0 - still));
+    float w = raw ? 1.0 : conf * (1.0 - still);
+    float2 vpx = v * size;
+    float3 o = blend;
+    // Most of a picture doesn't move: fetch the warped samples only where they count.
+    [branch] if (w > 0.002 && dot(vpx, vpx) > 0.01) {
+        float3 a = fetch_a(src - t * v, size);
+        float3 b = fetch_b(src + (1.0 - t) * v, size);
+        if (raw) return lerp(a, b, t);
+        // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
+        float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
+        float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
+        o = lerp(blend, warped, w);
+    }
     if (vectors) {
         float2 px = v * size;
         o = lerp(o, float3(saturate(0.5 + px / 40.0), 1.0 - conf), 0.6);
