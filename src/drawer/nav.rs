@@ -231,6 +231,8 @@ impl SettingsDrawer {
                         },
                     }));
                 }
+                s += 1;
+                rows.push(row("Stay awake", s, Nav::Choice { len: 2, at: (!self.model.stay_awake) as usize, pick: |this, i, _, cx| this.set_stay_awake(i == 0, cx) }));
             }
             Tab::Colour => {
                 let ranges = [Choice::Auto, Choice::Manual(ColourRange::Full), Choice::Manual(ColourRange::Limited)];

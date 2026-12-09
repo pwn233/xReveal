@@ -16,6 +16,16 @@ pub use macos::awake::DisplayAwake;
 #[cfg(target_os = "windows")]
 pub use windows::awake::DisplayAwake;
 
+/// Keeps the screen and the computer awake while it lives: Stay awake (#256).
+#[cfg(target_os = "macos")]
+pub use macos::awake::StayAwake;
+#[cfg(target_os = "windows")]
+pub use windows::awake::StayAwake;
+
+/// The reason the OS shows for Stay awake (`pmset -g assertions`, `powercfg /requests`).
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+const STAY_AWAKE_REASON: &str = "xReveal's Stay awake setting is on";
+
 /// The window's native handle, for the few things GPUI can't do (moving it to another screen).
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn raw_window(window: &gpui_kit::Window) -> Option<raw_window_handle::RawWindowHandle> {
