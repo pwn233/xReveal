@@ -1,0 +1,850 @@
+//! PROTOTYPE (xReveal#258), throwaway, never merged: frame generation on the live Windows video
+//! thread, to judge Blend against Flow on the real PS5 picture.
+//!
+//! - `XREVEAL_FRAMEGEN=off|blend|flow` turns the prototype on and picks the first mode. Unset, the
+//!   video thread is exactly today's.
+//! - **F8** cycles Off → Blend → Flow (xReveal must be the foreground window). **F9** shows the
+//!   motion vectors over the picture.
+//! - The performance box (F3) gets a row: mode, real → shown fps, GPU ms per generated frame (D3D11
+//!   timestamp queries), the hold. `capture → screen` counts when each real frame's moment is on
+//!   screen, so the added lag reads straight off it.
+//! - `XREVEAL_FRAMEGEN_LOG=<file>` appends one CSV line a second, for the measurement runs.
+//!
+//! While Blend or Flow is on, the waitable swap chain paces the loop: every refresh takes the newest
+//! frame without blocking, works out this refresh's phase between the previous real frame (A) and
+//! the newest (B) on a smoothed source clock, draws, and presents with `Present(1)`
+//! (docs/research/frame-generation-pacing.md §2.3). Each real frame is turned into RGB at source
+//! size by the normal video shader into a texture xReveal owns (that's the previous frame kept for
+//! the next pair), then a luma pyramid, global stats and, in Flow, the motion field are computed.
+
+use std::collections::VecDeque;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, DXGI_PRESENT};
+use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObjectEx};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F9};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+use windows::core::{PCSTR, Result, s};
+
+use super::super::media::{Frame, host_seconds};
+use super::{Renderer, layout};
+use crate::video::fill::Rect;
+use crate::video::picture::{self, FrameInfo, Plan, ShaderParams};
+use crate::video::slot::{FrameSlot, Taken};
+use crate::video::timing::Stamps;
+use crate::video::{VideoShared, lock};
+
+const SHADER: &str = include_str!("framegen.hlsl");
+const LEVELS: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Off,
+    Blend,
+    Flow,
+}
+
+impl Mode {
+    fn next(self) -> Self {
+        match self {
+            Mode::Off => Mode::Blend,
+            Mode::Blend => Mode::Flow,
+            Mode::Flow => Mode::Off,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Off => "Off",
+            Mode::Blend => "Blend",
+            Mode::Flow => "Flow",
+        }
+    }
+}
+
+/// `XREVEAL_FRAMEGEN`, if set: the first mode.
+pub(super) fn wanted() -> Option<Mode> {
+    let value = std::env::var("XREVEAL_FRAMEGEN").ok()?;
+    Some(match value.to_ascii_lowercase().as_str() {
+        "blend" => Mode::Blend,
+        "off" | "0" => Mode::Off,
+        _ => Mode::Flow,
+    })
+}
+
+pub(super) fn run(mut r: Renderer, slot: &FrameSlot<Frame>, shared: Arc<VideoShared>, mut mode: Mode) {
+    let mut fg = match FrameGen::new(&r.device) {
+        Ok(fg) => fg,
+        Err(error) => {
+            eprintln!("framegen: {error}");
+            return;
+        }
+    };
+    let mut keys = Keys::default();
+    let mut report = Report::new();
+    loop {
+        if keys.pressed(VK_F8.0) {
+            mode = mode.next();
+            fg.reset();
+            report.reset();
+        }
+        if keys.pressed(VK_F9.0) {
+            fg.show_vectors = !fg.show_vectors;
+        }
+        let closed = match mode {
+            // Today's path, unchanged: block on the slot, draw on arrival.
+            Mode::Off => match slot.take_timeout(Duration::from_millis(100)) {
+                Taken::Frame(frame) => {
+                    let _ = r.draw(Some(&frame));
+                    report.real += 1;
+                    report.shown += 1;
+                    false
+                }
+                Taken::TimedOut => false,
+                Taken::Closed => true,
+            },
+            _ => match fg.step(&mut r, slot, &shared, mode, &mut report) {
+                Ok(closed) => closed,
+                Err(error) => {
+                    eprintln!("framegen: {error}");
+                    false
+                }
+            },
+        };
+        if closed {
+            return;
+        }
+        report.tick(mode, &fg, &shared);
+    }
+}
+
+/// F8 / F9 edges, only while one of xReveal's windows is in front.
+struct Keys {
+    down: [bool; 256],
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self { down: [false; 256] }
+    }
+}
+
+impl Keys {
+    fn pressed(&mut self, vk: u16) -> bool {
+        let ours = unsafe {
+            let window: HWND = GetForegroundWindow();
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            pid == GetCurrentProcessId()
+        };
+        let down = ours && unsafe { GetAsyncKeyState(vk as i32) } as u16 & 0x8000 != 0;
+        let was = std::mem::replace(&mut self.down[vk as usize & 255], down);
+        down && !was
+    }
+}
+
+struct Tex {
+    srv: ID3D11ShaderResourceView,
+    uav: Option<ID3D11UnorderedAccessView>,
+    rtv: Option<ID3D11RenderTargetView>,
+    w: u32,
+    h: u32,
+}
+
+fn tex(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, uav: bool, rtv: bool) -> Result<Tex> {
+    let mut bind = D3D11_BIND_SHADER_RESOURCE.0 as u32;
+    if uav {
+        bind |= D3D11_BIND_UNORDERED_ACCESS.0 as u32;
+    }
+    if rtv {
+        bind |= D3D11_BIND_RENDER_TARGET.0 as u32;
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: w.max(1),
+        Height: h.max(1),
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: format,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: bind,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    unsafe {
+        let mut texture = None;
+        device.CreateTexture2D(&desc, None, Some(&mut texture))?;
+        let texture = texture.expect("created");
+        let (mut srv, mut u, mut r) = (None, None, None);
+        device.CreateShaderResourceView(&texture, None, Some(&mut srv))?;
+        if uav {
+            device.CreateUnorderedAccessView(&texture, None, Some(&mut u))?;
+        }
+        if rtv {
+            device.CreateRenderTargetView(&texture, None, Some(&mut r))?;
+        }
+        Ok(Tex { srv: srv.expect("created"), uav: u, rtv: r, w: w.max(1), h: h.max(1) })
+    }
+}
+
+/// Textures for one source size.
+struct Sized {
+    key: (u32, u32),
+    /// The real frames in RGB at source size, ping-pong: `cur` is B, the other A.
+    rgb: [Tex; 2],
+    /// Half-res luma pyramids, one per real frame.
+    lum: [[Tex; LEVELS]; 2],
+    flow: [Tex; LEVELS],
+    flow_final: Tex,
+}
+
+impl Sized {
+    fn new(device: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
+        let mut sizes = [(0u32, 0u32); LEVELS];
+        let (mut lw, mut lh) = (w.div_ceil(2), h.div_ceil(2));
+        for size in sizes.iter_mut() {
+            *size = (lw, lh);
+            lw = lw.div_ceil(2);
+            lh = lh.div_ceil(2);
+        }
+        let pyramid = || -> Result<[Tex; LEVELS]> {
+            let v: Vec<Tex> = sizes.iter().map(|&(lw, lh)| tex(device, lw, lh, DXGI_FORMAT_R8_UNORM, true, false)).collect::<Result<_>>()?;
+            Ok(v.try_into().ok().expect("LEVELS"))
+        };
+        let flow: Vec<Tex> = sizes
+            .iter()
+            .map(|&(lw, lh)| tex(device, lw.div_ceil(8), lh.div_ceil(8), DXGI_FORMAT_R16G16B16A16_FLOAT, true, false))
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            key: (w, h),
+            rgb: [tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)?, tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)?],
+            lum: [pyramid()?, pyramid()?],
+            flow_final: tex(device, sizes[0].0.div_ceil(8), sizes[0].1.div_ceil(8), DXGI_FORMAT_R16G16B16A16_FLOAT, true, false)?,
+            flow: flow.try_into().ok().expect("LEVELS"),
+        })
+    }
+}
+
+/// One real frame: its stamps and its time on the smoothed source clock.
+#[derive(Clone, Copy)]
+struct Real {
+    stamps: Stamps,
+    smooth: f64,
+}
+
+/// One timestamp set per loop: draw (per refresh) and ingest (per real frame).
+struct Timing {
+    disjoint: ID3D11Query,
+    stamps: [ID3D11Query; 4],
+    ingest: bool,
+    pending: bool,
+}
+
+struct FrameGen {
+    device: ID3D11Device,
+    luma_rgb: ID3D11ComputeShader,
+    luma_down: ID3D11ComputeShader,
+    global_cs: ID3D11ComputeShader,
+    motion: ID3D11ComputeShader,
+    median: ID3D11ComputeShader,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    params: ID3D11Buffer,
+    gen_cb: ID3D11Buffer,
+    cs: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    rasterizer: ID3D11RasterizerState,
+    global: Tex,
+    sized: Option<Sized>,
+    cur: usize,
+    a: Option<Real>,
+    b: Option<Real>,
+    info: Option<FrameInfo>,
+    flow_valid: bool,
+    pub show_vectors: bool,
+    /// Source clock: recent raw capture intervals, and the hold (s), adapted.
+    intervals: VecDeque<f64>,
+    lags: VecDeque<f64>,
+    hold: Option<f64>,
+    wakes: u32,
+    last_recorded: f64,
+    last_arrival: f64,
+    timings: Vec<Timing>,
+    next_timing: usize,
+    pending: VecDeque<(u32, Stamps)>,
+    last_sync: Option<(u32, f64)>,
+    period: f64,
+}
+
+fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    unsafe {
+        let (mut blob, mut errors) = (None, None);
+        let result = windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
+            SHADER.as_ptr() as *const _,
+            SHADER.len(),
+            s!("framegen.hlsl"),
+            None,
+            None,
+            entry,
+            target,
+            0,
+            0,
+            &mut blob,
+            Some(&mut errors),
+        );
+        if let Err(error) = result {
+            let message = errors
+                .map(|e: windows::Win32::Graphics::Direct3D::ID3DBlob| {
+                    String::from_utf8_lossy(std::slice::from_raw_parts(e.GetBufferPointer() as *const u8, e.GetBufferSize())).into_owned()
+                })
+                .unwrap_or_default();
+            eprintln!("framegen: shader compile failed: {message}");
+            return Err(error);
+        }
+        let blob = blob.expect("compiled");
+        Ok(std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec())
+    }
+}
+
+fn buffer(device: &ID3D11Device, bytes: u32) -> Result<ID3D11Buffer> {
+    let mut b = None;
+    unsafe {
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: bytes,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut b),
+        )?;
+    }
+    Ok(b.expect("created"))
+}
+
+fn write<T: Copy>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, value: &T) -> Result<()> {
+    unsafe {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
+        std::ptr::copy_nonoverlapping(value as *const T as *const u8, mapped.pData as *mut u8, size_of::<T>());
+        context.Unmap(buffer, 0);
+    }
+    Ok(())
+}
+
+fn query(device: &ID3D11Device, kind: D3D11_QUERY) -> Result<ID3D11Query> {
+    let mut q = None;
+    unsafe { device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut q))? };
+    Ok(q.expect("created"))
+}
+
+impl FrameGen {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        unsafe {
+            let cs = |entry| -> Result<ID3D11ComputeShader> {
+                let bytes = compile(entry, s!("cs_5_0"))?;
+                let mut shader = None;
+                device.CreateComputeShader(&bytes, None, Some(&mut shader))?;
+                Ok(shader.expect("created"))
+            };
+            let (mut vs, mut ps, mut sampler, mut rasterizer) = (None, None, None, None);
+            device.CreateVertexShader(&compile(s!("vs_main"), s!("vs_5_0"))?, None, Some(&mut vs))?;
+            device.CreatePixelShader(&compile(s!("ps_gen"), s!("ps_5_0"))?, None, Some(&mut ps))?;
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            device.CreateRasterizerState(
+                &D3D11_RASTERIZER_DESC { FillMode: D3D11_FILL_SOLID, CullMode: D3D11_CULL_NONE, DepthClipEnable: true.into(), ..Default::default() },
+                Some(&mut rasterizer),
+            )?;
+            let mut timings = Vec::new();
+            for _ in 0..12 {
+                timings.push(Timing {
+                    disjoint: query(device, D3D11_QUERY_TIMESTAMP_DISJOINT)?,
+                    stamps: [query(device, D3D11_QUERY_TIMESTAMP)?, query(device, D3D11_QUERY_TIMESTAMP)?, query(device, D3D11_QUERY_TIMESTAMP)?, query(device, D3D11_QUERY_TIMESTAMP)?],
+                    ingest: false,
+                    pending: false,
+                });
+            }
+            Ok(Self {
+                device: device.clone(),
+                luma_rgb: cs(s!("cs_luma_rgb"))?,
+                luma_down: cs(s!("cs_luma_down"))?,
+                global_cs: cs(s!("cs_global"))?,
+                motion: cs(s!("cs_motion"))?,
+                median: cs(s!("cs_median"))?,
+                vs: vs.expect("created"),
+                ps: ps.expect("created"),
+                params: buffer(device, size_of::<ShaderParams>() as u32)?,
+                gen_cb: buffer(device, 32)?,
+                cs: buffer(device, 48)?,
+                sampler: sampler.expect("created"),
+                rasterizer: rasterizer.expect("created"),
+                global: tex(device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, true, false)?,
+                sized: None,
+                cur: 0,
+                a: None,
+                b: None,
+                info: None,
+                flow_valid: false,
+                show_vectors: false,
+                intervals: VecDeque::new(),
+                lags: VecDeque::new(),
+                hold: None,
+                wakes: 0,
+                last_recorded: 0.0,
+                last_arrival: 0.0,
+                timings,
+                next_timing: 0,
+                pending: VecDeque::new(),
+                last_sync: None,
+                period: 0.0,
+            })
+        }
+    }
+
+    fn reset(&mut self) {
+        self.a = None;
+        self.b = None;
+        self.flow_valid = false;
+        self.lags.clear();
+        self.hold = None;
+    }
+
+    fn interval(&self) -> f64 {
+        let mut v: Vec<f64> = self.intervals.iter().copied().collect();
+        if v.is_empty() {
+            return 1.0 / 60.0;
+        }
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    }
+
+    /// One refresh: wait, take in a new real frame if one came, draw this refresh's phase, present.
+    /// Returns `true` once the slot is closed.
+    fn step(&mut self, r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &VideoShared, mode: Mode, report: &mut Report) -> Result<bool> {
+        unsafe {
+            // Block on the slot only when the Source has gone quiet, so No signal doesn't spin.
+            let quiet = host_seconds() - self.last_arrival > 0.25;
+            let mut early = None;
+            if quiet {
+                match slot.take_timeout(Duration::from_millis(100)) {
+                    Taken::Frame(frame) => early = Some(frame),
+                    Taken::TimedOut => {}
+                    Taken::Closed => return Ok(true),
+                }
+            }
+            WaitForSingleObjectEx(r.frame_latency, 1000, true);
+            let now = host_seconds();
+            r.follow_window_size()?;
+            if r.target.is_none() {
+                let back_buffer: ID3D11Texture2D = r.swap_chain.GetBuffer(0)?;
+                let mut target = None;
+                r.device.CreateRenderTargetView(&back_buffer, None, Some(&mut target))?;
+                r.target = target;
+            }
+            let target = r.target.clone().expect("created above");
+            let timing = self.begin_timing(&r.context);
+
+            // The newest real frame, taken in before drawing so it counts from this refresh.
+            let frame = match slot.take_timeout(Duration::ZERO) {
+                Taken::Frame(frame) => Some(frame),
+                Taken::TimedOut => early,
+                Taken::Closed => return Ok(true),
+            };
+            let ingested = frame.is_some();
+            if let Some(frame) = frame {
+                self.last_arrival = host_seconds();
+                self.ingest(r, &frame, shared, mode, timing)?;
+                report.real += 1;
+            } else if let Some(t) = timing {
+                r.context.End(&self.timings[t].stamps[1]);
+            }
+            if let Some(t) = timing {
+                r.context.End(&self.timings[t].stamps[2]);
+            }
+
+            // This refresh's moment on the source clock, and where it falls between A and B.
+            let mut shown: Option<Real> = None;
+            let mut phase = 1.0;
+            if let Some(b) = self.b {
+                self.lags.push_back(now - b.smooth);
+                while self.lags.len() > 360 {
+                    self.lags.pop_front();
+                }
+                self.wakes += 1;
+                if self.hold.is_none() || self.wakes.is_multiple_of(30) {
+                    let mut lags: Vec<f64> = self.lags.iter().copied().collect();
+                    lags.sort_by(f64::total_cmp);
+                    // Median lag + half an interval puts the newest frame's arrival at phase 0 of
+                    // its pair, on average (pacing research §3.4).
+                    let target_hold = lags[lags.len() / 2] + self.interval() / 2.0 + 0.0005;
+                    self.hold = Some(match self.hold {
+                        None => target_hold,
+                        Some(h) => h + 0.25 * (target_hold - h),
+                    });
+                }
+                let moment = now - self.hold.unwrap_or(0.0);
+                if let Some(a) = self.a {
+                    let span = b.smooth - a.smooth;
+                    phase = if span > 0.0 { ((moment - a.smooth) / span).clamp(0.0, 1.0) } else { 1.0 };
+                    shown = if moment >= b.smooth { Some(b) } else if moment >= a.smooth { Some(a) } else { None };
+                } else {
+                    shown = Some(b);
+                }
+            }
+
+            match (self.info, self.sized.as_ref()) {
+                (Some(info), Some(_)) if self.b.is_some() => {
+                    let settings = *lock(&shared.picture);
+                    let plan = picture::plan(info, &settings, (r.size.0 as f64, r.size.1 as f64));
+                    self.draw(&r.context, &target, &plan, phase, mode)?;
+                }
+                _ => r.context.ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]),
+            }
+            if let Some(t) = timing {
+                let ctx = &r.context;
+                ctx.End(&self.timings[t].stamps[3]);
+                ctx.End(&self.timings[t].disjoint);
+                self.timings[t].ingest = ingested;
+                self.timings[t].pending = true;
+            }
+            r.swap_chain.Present(1, DXGI_PRESENT(0)).ok()?;
+            report.shown += 1;
+            if self.a.is_some() && phase > 0.001 && phase < 0.999 {
+                report.generated += 1;
+            }
+            // capture → screen: when each real frame's own moment reaches the screen.
+            if let Some(real) = shown
+                && real.stamps.capture > self.last_recorded
+            {
+                self.last_recorded = real.stamps.capture;
+                if let Ok(id) = r.swap_chain.GetLastPresentCount() {
+                    self.pending.push_back((id, real.stamps));
+                }
+            }
+            self.match_presents(r, shared);
+            self.collect(&r.context, report);
+            Ok(false)
+        }
+    }
+
+    /// Matches recorded presents to DXGI's frame statistics, every refresh: the present that reached
+    /// the screen gets its vblank time; one the statistics skipped over gets it extrapolated.
+    fn match_presents(&mut self, r: &Renderer, shared: &VideoShared) {
+        let mut fs = DXGI_FRAME_STATISTICS::default();
+        if unsafe { r.swap_chain.GetFrameStatistics(&mut fs) }.is_err() || fs.SyncQPCTime == 0 {
+            return;
+        }
+        let frequency = {
+            let mut f = 0i64;
+            let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceFrequency(&mut f) };
+            f.max(1) as f64
+        };
+        let at = fs.SyncQPCTime as f64 / frequency;
+        if let Some((count, t)) = self.last_sync
+            && fs.PresentCount > count
+            && at > t
+        {
+            let p = (at - t) / (fs.PresentCount - count) as f64;
+            self.period = if self.period == 0.0 { p } else { self.period + 0.05 * (p - self.period) };
+        }
+        self.last_sync = Some((fs.PresentCount, at));
+        let mut stats = lock(&shared.stats);
+        while let Some(&(id, stamps)) = self.pending.front() {
+            if id > fs.PresentCount {
+                break;
+            }
+            self.pending.pop_front();
+            stats.presented(stamps, at - (fs.PresentCount - id) as f64 * self.period, false);
+        }
+        while self.pending.len() > 16 {
+            self.pending.pop_front();
+        }
+    }
+
+    fn begin_timing(&mut self, context: &ID3D11DeviceContext) -> Option<usize> {
+        let t = self.next_timing;
+        if self.timings[t].pending {
+            return None; // results not back yet: skip timing this refresh
+        }
+        self.next_timing = (t + 1) % self.timings.len();
+        unsafe {
+            context.Begin(&self.timings[t].disjoint);
+            context.End(&self.timings[t].stamps[0]);
+        }
+        Some(t)
+    }
+
+    /// Reads back finished timestamp sets (never waits).
+    fn collect(&mut self, context: &ID3D11DeviceContext, report: &mut Report) {
+        for timing in self.timings.iter_mut().filter(|t| t.pending) {
+            unsafe {
+                let mut disjoint = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT { Frequency: 0, Disjoint: true.into() };
+                let flags = D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32;
+                if context.GetData(&timing.disjoint, Some(&mut disjoint as *mut _ as *mut _), size_of_val(&disjoint) as u32, flags).is_err()
+                    || disjoint.Frequency == 0
+                {
+                    continue;
+                }
+                let mut t = [u64::MAX; 4];
+                for (i, q) in timing.stamps.iter().enumerate() {
+                    let _ = context.GetData(q, Some(&mut t[i] as *mut u64 as *mut _), 8, flags);
+                }
+                if t.contains(&u64::MAX) {
+                    continue;
+                }
+                timing.pending = false;
+                if disjoint.Disjoint.as_bool() {
+                    continue;
+                }
+                let ms = |a: u64, b: u64| b.saturating_sub(a) as f64 / disjoint.Frequency as f64 * 1000.0;
+                report.draw_ms.push(ms(t[2], t[3]));
+                if timing.ingest {
+                    report.ingest_ms.push(ms(t[1], t[2]));
+                }
+            }
+        }
+    }
+
+    /// A new real frame: upload, turn into RGB at source size (B), luma pyramid, stats, motion.
+    fn ingest(&mut self, r: &mut Renderer, frame: &Frame, shared: &VideoShared, mode: Mode, timing: Option<usize>) -> Result<()> {
+        let (w, h) = r.upload(frame)?;
+        // GPU time from here: the CPU decode and the upload copy are today's work too.
+        if let Some(t) = timing {
+            unsafe { r.context.End(&self.timings[t].stamps[1]) };
+        }
+        let info = FrameInfo { width: w, height: h, layout: layout(frame.format.pixel_format), os_squeezed: false };
+        if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
+            self.sized = Some(Sized::new(&self.device, w, h)?);
+            self.reset();
+        }
+        self.info = Some(info);
+        // Source clock: median interval, phase-locked gently to the raw captures.
+        let capture = frame.stamps.capture;
+        if std::env::var_os("XREVEAL_FRAMEGEN_DEBUG").is_some() {
+            eprintln!("fgdbg capture {:.6} arrival {:.6} delta {:.3} ms", capture, frame.stamps.arrival, self.b.map_or(0.0, |b| (capture - b.stamps.capture) * 1000.0));
+        }
+        if let Some(b) = self.b {
+            let raw = capture - b.stamps.capture;
+            if raw > 0.0 && raw < 0.2 {
+                self.intervals.push_back(raw);
+                while self.intervals.len() > 32 {
+                    self.intervals.pop_front();
+                }
+            }
+        }
+        let interval = self.interval();
+        let smooth = match self.b {
+            Some(b) => {
+                let predicted = b.smooth + interval * ((capture - b.stamps.capture) / interval).round().max(1.0);
+                if (capture - predicted).abs() > interval * 0.5 { capture } else { predicted + 0.05 * (capture - predicted) }
+            }
+            None => capture,
+        };
+        self.a = self.b;
+        self.b = Some(Real { stamps: frame.stamps, smooth });
+        self.cur ^= 1;
+        let have_pair = self.a.is_some();
+
+        let settings = *lock(&shared.picture);
+        let plan = picture::plan(info, &settings, (w as f64, h as f64));
+        let sized = self.sized.as_ref().expect("made above");
+        let (cur, prev) = (self.cur, self.cur ^ 1);
+        let ctx = &r.context;
+        // The normal video shader, at source size with no Fill mapping: colour only.
+        let resolve = Plan {
+            viewport: Rect { x: 0.0, y: 0.0, width: w as f64, height: h as f64 },
+            params: ShaderParams { mapping: [0.0, 0.0, 1.0, 1.0], smart: [0.0; 4], ..plan.params },
+        };
+        r.pass.encode(ctx, sized.rgb[cur].rtv.as_ref().expect("rtv"), r.planes.as_ref().expect("uploaded"), &resolve)?;
+        unsafe {
+            ctx.OMSetRenderTargets(None, None);
+            ctx.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.CSSetConstantBuffers(2, Some(&[Some(self.cs.clone())]));
+        }
+        let lum = &sized.lum[cur];
+        self.dispatch(ctx, &self.luma_rgb, [lum[0].w as f32, lum[0].h as f32, w as f32, h as f32], [0.0; 4], [0.0; 4], &[(4, &sized.rgb[cur])], (0, &lum[0]), (lum[0].w.div_ceil(8), lum[0].h.div_ceil(8)))?;
+        for k in 1..LEVELS {
+            let size = [lum[k].w as f32, lum[k].h as f32, lum[k - 1].w as f32, lum[k - 1].h as f32];
+            self.dispatch(ctx, &self.luma_down, size, [0.0; 4], [0.0; 4], &[(6, &lum[k - 1])], (0, &lum[k]), (lum[k].w.div_ceil(8), lum[k].h.div_ceil(8)))?;
+        }
+        self.flow_valid = false;
+        if have_pair {
+            let (la, lb) = (&sized.lum[prev], &sized.lum[cur]);
+            let top = LEVELS - 1;
+            self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &self.global), (1, 1))?;
+            if mode == Mode::Flow {
+                for k in (0..LEVELS).rev() {
+                    let coarsest = k == LEVELS - 1;
+                    let f = &sized.flow[k];
+                    let size = [f.w as f32, f.h as f32, lb[k].w as f32, lb[k].h as f32];
+                    let search = if coarsest { [8.0, 1.0, 0.0005, 0.9] } else { [2.0, 0.0, 0.002, 0.9] };
+                    let extra = [if k == 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
+                    let mut inputs = vec![(5, &la[k]), (6, &lb[k])];
+                    if !coarsest {
+                        inputs.push((7, &sized.flow[k + 1]));
+                    }
+                    self.dispatch(ctx, &self.motion, size, search, extra, &inputs, (1, f), (f.w, f.h))?;
+                }
+                let f = &sized.flow_final;
+                self.dispatch(ctx, &self.median, [f.w as f32, f.h as f32, f.w as f32, f.h as f32], [0.0; 4], [0.0; 4], &[(7, &sized.flow[0])], (1, f), (f.w.div_ceil(8), f.h.div_ceil(8)))?;
+                self.flow_valid = true;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch(
+        &self,
+        ctx: &ID3D11DeviceContext,
+        shader: &ID3D11ComputeShader,
+        size: [f32; 4],
+        search: [f32; 4],
+        extra: [f32; 4],
+        inputs: &[(u32, &Tex)],
+        output: (u32, &Tex),
+        groups: (u32, u32),
+    ) -> Result<()> {
+        write(ctx, &self.cs, &[size, search, extra])?;
+        unsafe {
+            ctx.CSSetShader(shader, None);
+            for &(slot, t) in inputs {
+                ctx.CSSetShaderResources(slot, Some(&[Some(t.srv.clone())]));
+            }
+            let uav = [output.1.uav.clone()];
+            ctx.CSSetUnorderedAccessViews(output.0, 1, Some(uav.as_ptr()), None);
+            ctx.Dispatch(groups.0.max(1), groups.1.max(1), 1);
+            // Unbind, so the output can be read and the inputs written next.
+            let none: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+            ctx.CSSetUnorderedAccessViews(output.0, 1, Some(none.as_ptr()), None);
+            ctx.CSSetShaderResources(4, Some(&[None, None, None, None]));
+        }
+        Ok(())
+    }
+
+    /// This refresh's picture, at `phase` between A and B, into the swap chain.
+    fn draw(&self, ctx: &ID3D11DeviceContext, target: &ID3D11RenderTargetView, plan: &Plan, phase: f64, mode: Mode) -> Result<()> {
+        let sized = self.sized.as_ref().expect("checked");
+        let (cur, prev) = (self.cur, self.cur ^ 1);
+        let a = if self.a.is_some() { &sized.rgb[prev] } else { &sized.rgb[cur] };
+        let b = &sized.rgb[cur];
+        let mode_code = if mode == Mode::Flow { 2.0 } else { 1.0 };
+        let gen_params: [[f32; 4]; 2] = [
+            [if self.a.is_some() { phase as f32 } else { 1.0 }, mode_code, b.w as f32, b.h as f32],
+            [self.show_vectors as u8 as f32, self.flow_valid as u8 as f32, 0.0, 0.0],
+        ];
+        write(ctx, &self.params, &plan.params)?;
+        write(ctx, &self.gen_cb, &gen_params)?;
+        unsafe {
+            ctx.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]);
+            let vp = plan.viewport;
+            ctx.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: vp.x as f32, TopLeftY: vp.y as f32, Width: vp.width as f32, Height: vp.height as f32, MinDepth: 0.0, MaxDepth: 1.0 }]));
+            ctx.RSSetState(&self.rasterizer);
+            ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
+            ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            ctx.VSSetShader(&self.vs, None);
+            ctx.PSSetShader(&self.ps, None);
+            let flow = if self.flow_valid { sized.flow_final.srv.clone() } else { sized.flow[0].srv.clone() };
+            ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), Some(b.srv.clone()), Some(flow), Some(self.global.srv.clone())]));
+            ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone()), Some(self.gen_cb.clone())]));
+            ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.Draw(3, 0);
+            // The RGB textures become render targets again on the next real frame.
+            ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
+        }
+        Ok(())
+    }
+}
+
+/// Once a second: the performance box row and the CSV line.
+struct Report {
+    since: Instant,
+    real: u32,
+    shown: u32,
+    generated: u32,
+    draw_ms: Vec<f64>,
+    ingest_ms: Vec<f64>,
+    log: Option<std::fs::File>,
+    started: Instant,
+}
+
+fn mean(v: &[f64]) -> f64 {
+    if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 }
+}
+
+impl Report {
+    fn new() -> Self {
+        let log = std::env::var_os("XREVEAL_FRAMEGEN_LOG").and_then(|path| {
+            let new = !std::path::Path::new(&path).exists();
+            let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+            if new {
+                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50");
+            }
+            Some(file)
+        });
+        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now() }
+    }
+
+    fn reset(&mut self) {
+        self.since = Instant::now();
+        self.real = 0;
+        self.shown = 0;
+        self.generated = 0;
+        self.draw_ms.clear();
+        self.ingest_ms.clear();
+    }
+
+    fn tick(&mut self, mode: Mode, fg: &FrameGen, shared: &VideoShared) {
+        let elapsed = self.since.elapsed().as_secs_f64();
+        if elapsed < 1.0 {
+            return;
+        }
+        let real = self.real as f64 / elapsed;
+        let shown = self.shown as f64 / elapsed;
+        let generated = self.generated as f64 / elapsed;
+        let draw = mean(&self.draw_ms);
+        let ingest = mean(&self.ingest_ms);
+        // Each generated frame's draw, plus the per-real-frame work spread over the generated ones.
+        let per_generated = if generated > 0.0 { draw + ingest * real / generated } else { 0.0 };
+        let busy = (draw * shown + ingest * real) / 10.0;
+        let hold = fg.hold.unwrap_or(0.0) * 1000.0;
+        let summary = lock(&shared.stats).summary(0);
+        let (c50, c99) = summary.capture_to_screen.unwrap_or((0.0, 0.0));
+        let share = summary.arrival_to_screen.map_or(0.0, |s| s.0);
+        let row = if mode == Mode::Off {
+            format!("Off · {real:.1} → {shown:.0} fps")
+        } else {
+            format!(
+                "{} · {real:.1} → {shown:.0} fps · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
+                mode.name(),
+                if fg.show_vectors { " · vectors" } else { "" }
+            )
+        };
+        *lock(&crate::video::PROTO_FG) = row;
+        if let Some(log) = self.log.as_mut() {
+            let _ = writeln!(
+                log,
+                "{:.1},{},{real:.2},{shown:.2},{generated:.2},{draw:.4},{ingest:.4},{per_generated:.4},{busy:.3},{hold:.2},{c50:.2},{c99:.2},{share:.2}",
+                self.started.elapsed().as_secs_f64(),
+                mode.name()
+            );
+        }
+        self.reset();
+    }
+}

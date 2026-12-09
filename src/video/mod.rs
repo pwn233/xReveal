@@ -30,6 +30,9 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// PROTOTYPE (xReveal#258): the frame generation prototype's line for the performance box.
+pub static PROTO_FG: Mutex<String> = Mutex::new(String::new());
+
 /// When the process started (set first thing in `main`).
 pub static LAUNCH: OnceLock<Instant> = OnceLock::new();
 

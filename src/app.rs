@@ -525,6 +525,8 @@ impl XReveal {
             "late": stats.late,
             // The video pass's own GPU share over the last 5 s (#218); null on Windows.
             "gpu_pct": self.gpu_pct(),
+            // PROTOTYPE (xReveal#258)
+            "proto_fg": crate::video::lock(&crate::video::PROTO_FG).clone(),
             // The overlay's latency rows (#221): xReveal's share [p50, p99] in ms, and launch → the
             // first presented frame (from the access grant when xReveal had to wait for it).
             "share_ms": stats.arrival_to_screen.map(|(p50, p99)| [p50, p99]),
@@ -2059,6 +2061,11 @@ pub fn stats_rows(summary: Option<Summary>, description: &str, to_picture: Optio
     }
     if shows.format {
         rows.push(("format", description.to_owned()));
+    }
+    // PROTOTYPE (xReveal#258)
+    let proto = crate::video::lock(&crate::video::PROTO_FG).clone();
+    if !proto.is_empty() {
+        rows.push(("frame gen", proto));
     }
     rows
 }

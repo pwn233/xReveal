@@ -25,6 +25,10 @@ use crate::video::timing::{self, Stamps};
 use crate::video::{VideoShared, lock};
 use crate::video::slot::FrameSlot;
 
+// PROTOTYPE (xReveal#258): frame generation behind XREVEAL_FRAMEGEN. Never merged.
+#[path = "framegen.rs"]
+mod framegen;
+
 const SHADER: &str = include_str!("video.hlsl");
 const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
@@ -43,6 +47,11 @@ pub fn run(surface: Surface, slot: &FrameSlot<Frame>, shared: Arc<VideoShared>) 
         return;
     }
     crate::video::mark_first_present();
+
+    if let Some(mode) = framegen::wanted() {
+        framegen::run(renderer, slot, shared, mode);
+        return;
+    }
 
     let mut reported = false;
     timing::run_video_loop(slot, &shared.delay, &shared.stats, super::media::host_seconds, |frame| {
