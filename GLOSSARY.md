@@ -90,8 +90,12 @@ The last picture, dimmed, with a "waiting for it" message, shown when the Source
 _Avoid_: disconnected error
 
 **Stats overlay**
-A small corner readout, toggled by F3, showing how long frames take from the Source to the screen, the real frame rate, dropped frames and the active Video format. Off by default. The app calls it the **performance box**.
+A small corner readout, toggled by F3, showing the lag from the console to the screen, the frame rate, Hiccups and the picture the Source sends. Off by default. The app calls it the **performance box**. It comes in four **box styles**: One line (the default), Verdict, Meters and Table.
 _Avoid_: debug overlay, FPS counter
+
+**Hiccup**
+A frame from the Source that was skipped or shown late, counted over the last minute. Nothing in the last minute reads as smooth; a few is a few hiccups; many is struggling.
+_Avoid_: dropped frame (alone), stutter
 
 **Audio route**
 Which audio input (usually the Source's own audio) xReveal plays, and which output device it plays to.
