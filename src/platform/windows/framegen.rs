@@ -362,6 +362,7 @@ struct FrameGen {
     next_timing: usize,
     pending: VecDeque<(u32, Stamps)>,
     cadence: Vec<u8>,
+    dedup: bool,
     last_sync: Option<(u32, f64)>,
     period: f64,
 }
@@ -531,6 +532,7 @@ impl FrameGen {
                 next_timing: 0,
                 pending: VecDeque::new(),
                 cadence: Vec::new(),
+                dedup: std::env::var_os("XREVEAL_FRAMEGEN_DEDUP").is_none_or(|v| v != "0"),
                 last_sync: None,
                 period: 0.0,
             })
@@ -548,12 +550,11 @@ impl FrameGen {
     }
 
     fn interval(&self) -> f64 {
-        let mut v: Vec<f64> = self.intervals.iter().copied().collect();
+        let v: Vec<f64> = self.intervals.iter().copied().collect();
         if v.is_empty() {
             return 1.0 / 60.0;
         }
-        v.sort_by(f64::total_cmp);
-        v[v.len() / 2]
+        v.iter().sum::<f64>() / v.len() as f64
     }
 
     /// One refresh: wait, take in a new real frame if one came, draw this refresh's phase, present.
@@ -588,12 +589,15 @@ impl FrameGen {
                 Taken::TimedOut => early,
                 Taken::Closed => return Ok(true),
             };
-            let ingested = frame.is_some();
+            let mut ingested = false;
             if let Some(frame) = frame {
                 self.last_arrival = host_seconds();
-                self.ingest(r, &frame, shared, mode, timing, report)?;
-                report.real += 1;
-            } else if let Some(t) = timing {
+                ingested = self.ingest(r, &frame, shared, mode, timing, report)?;
+                if ingested {
+                    report.real += 1;
+                }
+            }
+            if !ingested && let Some(t) = timing {
                 r.context.End(&self.timings[t].stamps[1]);
             }
             if let Some(t) = timing {
@@ -744,7 +748,47 @@ impl FrameGen {
     }
 
     /// A new real frame: upload, turn into RGB at source size (B), luma pyramid, stats, motion.
-    fn ingest(&mut self, r: &mut Renderer, frame: &Frame, shared: &VideoShared, mode: Mode, timing: Option<usize>, report: &mut Report) -> Result<()> {
+    fn ingest(&mut self, r: &mut Renderer, frame: &Frame, shared: &VideoShared, mode: Mode, timing: Option<usize>, report: &mut Report) -> Result<bool> {
+        // A repeated frame (30 fps content in a 50/60 fps capture): the same picture plus the card's
+        // compression noise. It carries no new moment, so it's left out of the content timeline.
+        let capture = frame.stamps.capture;
+        let fmt = frame.format;
+        if fmt.pixel_format != super::super::media::PixelFormat::Mjpeg {
+            let step = if fmt.pixel_format == super::super::media::PixelFormat::Yuy2 { 2 } else { 1 };
+            let grid: Vec<u8> = frame
+                .with_pixels(|bytes, pitch| {
+                    let mut g = Vec::with_capacity(96 * 54);
+                    for gy in 0..54 {
+                        for gx in 0..96 {
+                            let (x, y) = (gx * fmt.width as usize / 96 + 3, gy * fmt.height as usize / 54 + 3);
+                            g.push(bytes.get(y * pitch + x * step).copied().unwrap_or(0));
+                        }
+                    }
+                    g
+                })
+                .unwrap_or_default();
+            let same_size = self.cadence.len() == grid.len() && self.info.is_some_and(|i| (i.width, i.height) == (fmt.width, fmt.height));
+            let diffs = self.cadence.iter().zip(&grid).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs());
+            let (sum, big) = diffs.fold((0u32, 0u32), |(s, n), d| (s + d, n + (d >= 6) as u32));
+            let mean = sum as f64 / grid.len().max(1) as f64;
+            let frac = big as f64 / grid.len().max(1) as f64;
+            let repeat = self.dedup && same_size && self.b.is_some() && mean < 0.9 && frac < 0.01;
+            if std::env::var_os("XREVEAL_FRAMEGEN_DEBUG").is_some() {
+                eprintln!(
+                    "fgdbg capture {:.6} delta {:.3} ms change {:.2} big {:.4} {}",
+                    capture,
+                    self.b.map_or(0.0, |b| (capture - b.stamps.capture) * 1000.0),
+                    mean,
+                    frac,
+                    if repeat { "repeat" } else { "new" }
+                );
+            }
+            if repeat {
+                report.repeats += 1;
+                return Ok(false);
+            }
+            self.cadence = grid;
+        }
         let (w, h) = r.upload(frame)?;
         // GPU time from here: the CPU decode and the upload copy are today's work too.
         if let Some(t) = timing {
@@ -756,26 +800,7 @@ impl FrameGen {
             self.reset();
         }
         self.info = Some(info);
-        // Source clock: median interval, phase-locked gently to the raw captures.
-        let capture = frame.stamps.capture;
-        if std::env::var_os("XREVEAL_FRAMEGEN_DEBUG").is_some() {
-            // Cadence: mean |luma change| from the last frame on a 96x54 grid (0 = a repeated frame).
-            let fmt = frame.format;
-            let step = if fmt.pixel_format == super::super::media::PixelFormat::Yuy2 { 2 } else { 1 };
-            let grid: Vec<u8> = frame.with_pixels(|bytes, pitch| {
-                let mut g = Vec::with_capacity(96 * 54);
-                for gy in 0..54 {
-                    for gx in 0..96 {
-                        let (x, y) = (gx * fmt.width as usize / 96, gy * fmt.height as usize / 54);
-                        g.push(bytes.get(y * pitch + x * step).copied().unwrap_or(0));
-                    }
-                }
-                g
-            }).unwrap_or_default();
-            let diff = self.cadence.iter().zip(&grid).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as f64).sum::<f64>() / grid.len() as f64;
-            eprintln!("fgdbg capture {:.6} delta {:.3} ms change {:.2}", capture, self.b.map_or(0.0, |b| (capture - b.stamps.capture) * 1000.0), diff);
-            self.cadence = grid;
-        }
+        // Content clock: mean interval of new frames, phase-locked gently to their captures.
         if let Some(b) = self.b {
             let raw = capture - b.stamps.capture;
             if raw > 0.0 && raw < 0.2 {
@@ -890,7 +915,7 @@ impl FrameGen {
         if mode != Mode::Flow {
             self.history = false;
         }
-        Ok(())
+        Ok(true)
     }
 
     /// The block field from `la` to `lb`, coarse to fine, then the 3x3 median into `out`.
@@ -1012,6 +1037,7 @@ struct Report {
     started: Instant,
     /// Held-out score sums: |error| x 1000 for repeat, Blend, first Flow, new Flow; the same four
     /// as pixels > 20/255 off; samples.
+    repeats: u32,
     score: [u64; SCORE],
     score_logged: [u64; SCORE],
 }
@@ -1046,7 +1072,7 @@ impl Report {
             }
             Some(file)
         });
-        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now(), score: [0; SCORE], score_logged: [0; SCORE] }
+        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now(), repeats: 0, score: [0; SCORE], score_logged: [0; SCORE] }
     }
 
     fn reset(&mut self) {
@@ -1054,6 +1080,7 @@ impl Report {
         self.real = 0;
         self.shown = 0;
         self.generated = 0;
+        self.repeats = 0;
         self.draw_ms.clear();
         self.ingest_ms.clear();
     }
@@ -1079,8 +1106,9 @@ impl Report {
             format!("Off · {real:.1} → {shown:.0} fps")
         } else {
             format!(
-                "{} · {real:.1} → {shown:.0} fps · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
+                "{} · {real:.1} → {shown:.0} fps ({:.0} repeats/s left out) · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
                 mode.name(),
+                self.repeats as f64 / elapsed,
                 if fg.show_vectors { " · vectors" } else { "" }
             )
         };
