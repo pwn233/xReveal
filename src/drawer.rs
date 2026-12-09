@@ -6,7 +6,7 @@
 //! keeps it hostable in its own window too (Windows draws it in a separate transparent window).
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
+use gpui_kit::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -215,6 +215,16 @@ impl Tab {
 }
 
 /// Plain-language hint lines, one per setting (docs/spec/v1.md §2.3).
+/// The Custom target from what's typed in its box, moved by `step` and kept within 1–1000 fps:
+/// a number too big for it (however many digits) is the most it takes, and anything that isn't a
+/// number keeps `current`.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn typed_target(text: &str, current: u32, step: i64) -> u32 {
+    let text = text.trim();
+    let typed = (!text.is_empty() && text.chars().all(|c| c.is_ascii_digit())).then(|| text.parse::<u64>().unwrap_or(u64::MAX).min(MAX_TARGET as u64) as i64);
+    (typed.unwrap_or(current as i64) + step).clamp(1, MAX_TARGET as i64) as u32
+}
+
 /// Frame generation's Custom target: what it starts at, and the most it takes.
 const DEFAULT_TARGET: u32 = 60;
 pub(crate) const MAX_TARGET: u32 = 1000;
@@ -428,16 +438,17 @@ impl SettingsDrawer {
                 this.set_look(Look { opacity: value.round() / 100.0, ..this.model.look }, cx);
             }
         }));
-        let target_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(model.frame_generation_target.unwrap_or(DEFAULT_TARGET).to_string()).step(1.0).min(1.0).max(MAX_TARGET as f64)
-        });
-        subscriptions.push(cx.subscribe(&target_input, |this: &mut Self, input, event: &InputEvent, cx| {
-            if let InputEvent::Change = event
-                && this.model.frame_generation_target.is_some()
-                && let Ok(fps) = input.read(cx).value().trim().parse::<u32>()
-            {
-                this.set_frame_generation_target(Some(fps.clamp(1, MAX_TARGET)), cx);
+        // Typing takes effect on Enter or on leaving the box, so "120" doesn't pass through 1 and
+        // 12 fps on the way; the +/- buttons and the arrow keys take effect at once.
+        let target_input = cx.new(|cx| InputState::new(window, cx).default_value(model.frame_generation_target.unwrap_or(DEFAULT_TARGET).to_string()));
+        subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                this.commit_frame_generation_target(0, window, cx);
             }
+        }));
+        subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &NumberInputEvent, window, cx| {
+            let NumberInputEvent::Step(action) = event;
+            this.commit_frame_generation_target(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
         }));
         let custom_ratio = preset_label(p.target_ratio).is_none();
         let mut this = Self {
@@ -828,6 +839,19 @@ impl SettingsDrawer {
     fn choose_frame_generation_target(&mut self, custom: bool, cx: &mut Context<Self>) {
         let fps = self.target_input.read(cx).value().trim().parse::<u32>().unwrap_or(DEFAULT_TARGET).clamp(1, MAX_TARGET);
         self.set_frame_generation_target(custom.then_some(fps), cx);
+    }
+
+    /// What's in the box, moved by `step`, kept within 1–1000 fps and written back, becomes the
+    /// Custom target: a number too big (or too small) for it shows as the nearest it takes, and
+    /// one that isn't a number goes back to the target it had.
+    #[cfg(not(target_os = "macos"))]
+    fn commit_frame_generation_target(&mut self, step: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.model.frame_generation_target else { return };
+        let fps = typed_target(&self.target_input.read(cx).value(), current, step);
+        if self.target_input.read(cx).value().trim() != fps.to_string() {
+            self.target_input.update(cx, |input, cx| input.set_value(fps.to_string(), window, cx));
+        }
+        self.set_frame_generation_target(Some(fps), cx);
     }
 
     /// The Custom target from the arrow keys: the box follows.
@@ -1738,7 +1762,7 @@ fn quiet_button(id: &'static str, icon: IconName, label: &'static str) -> Statef
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{DelaySettings, SLIDE_IN, SLIDE_OUT, Slide, TargetRatio, VideoFormat, input_label, input_lag_warning, preset_label, readout};
+    use super::{DelaySettings, SLIDE_IN, SLIDE_OUT, Slide, TargetRatio, VideoFormat, input_label, input_lag_warning, preset_label, readout, typed_target};
     use std::time::Duration;
 
     #[test]
@@ -1800,5 +1824,19 @@ mod tests {
     fn formats_read_like_an_on_screen_menu() {
         assert_eq!(readout(VideoFormat { width: 1280, height: 720, fps: 60.0 }), "1280 × 720 · 60");
         assert_eq!(readout(VideoFormat { width: 1920, height: 1080, fps: 59.94 }), "1920 × 1080 · 60");
+    }
+
+    #[test]
+    fn a_typed_target_is_kept_within_what_it_takes() {
+        assert_eq!(typed_target(" 120 ", 60, 0), 120);
+        assert_eq!(typed_target("5000", 60, 0), 1000, "too big: the most it takes");
+        assert_eq!(typed_target("99999999999999999999999", 60, 0), 1000, "too many digits to count");
+        assert_eq!(typed_target("0", 60, 0), 1);
+        assert_eq!(typed_target("sixty", 60, 0), 60, "not a number: as it was");
+        assert_eq!(typed_target("", 90, 0), 90);
+        assert_eq!(typed_target("-5", 60, 0), 60);
+        assert_eq!(typed_target("1000", 60, 1), 1000, "+ at the top stays there");
+        assert_eq!(typed_target("1", 60, -1), 1);
+        assert_eq!(typed_target("60", 60, 1), 61);
     }
 }
