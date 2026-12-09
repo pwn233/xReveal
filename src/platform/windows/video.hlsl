@@ -50,7 +50,7 @@ float4 weights(float t) {
     return 0.5 * float4(-t3 + 2.0 * t2 - t, 3.0 * t3 - 5.0 * t2 + 2.0, -3.0 * t3 + 4.0 * t2 + t, t3 - t2);
 }
 
-float fetch_luma(int x, int y, int layout) {
+float fetch_luma(Texture2D<float4> first, int x, int y, int layout) {
     if (layout == 2) {
         return first.Load(int3(x * 3, y, 0)).r;
     }
@@ -61,7 +61,7 @@ float fetch_luma(int x, int y, int layout) {
     return first.Load(int3(x, y, 0)).r;
 }
 
-float2 fetch_chroma(int x, int y, int layout) {
+float2 fetch_chroma(Texture2D<float4> first, Texture2D<float4> second, int x, int y, int layout) {
     if (layout == 2) {
         return float2(first.Load(int3(x * 3 + 1, y, 0)).r, first.Load(int3(x * 3 + 2, y, 0)).r);
     }
@@ -90,15 +90,13 @@ float4 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
     return sum / (sx.y + sy.y - sx.y * sy.y);
 }
 
-float4 ps_main(VertexOut i) : SV_Target {
-    int layout = int(misc.y + 0.5);
-    float2 src = source_uv(i.uv);
-
+// One picture's colour at source UV `src`, from its planes (`first`, `second`).
+float3 shade(Texture2D<float4> first, Texture2D<float4> second, float2 src, int layout) {
     // NV12: each plane is its own texture, so the hardware can filter.
     if (layout == 0) {
         float4 ycc = float4(catmull_rom_5(first, src, sizes.xy).r, catmull_rom_5(second, src, sizes.zw).rg, 1.0);
         float3 rgb = saturate(float3(dot(colour[0], ycc), dot(colour[1], ycc), dot(colour[2], ycc)));
-        return float4(pow(rgb, misc.xxx), 1.0);
+        return pow(rgb, misc.xxx);
     }
 
     // Luma: 4×4 Catmull-Rom taps, clamped at the edges.
@@ -112,7 +110,7 @@ float4 ps_main(VertexOut i) : SV_Target {
         float row = 0.0;
         [unroll] for (int k = 0; k < 4; k++) {
             int x = clamp(int(li.x) + k - 1, 0, lmax.x);
-            row += lwx[k] * fetch_luma(x, y, layout);
+            row += lwx[k] * fetch_luma(first, x, y, layout);
         }
         luma += lwy[j] * row;
     }
@@ -128,12 +126,81 @@ float4 ps_main(VertexOut i) : SV_Target {
         float2 row = 0.0;
         [unroll] for (int n = 0; n < 4; n++) {
             int x = clamp(int(ci.x) + n - 1, 0, cmax.x);
-            row += cwx[n] * fetch_chroma(x, y, layout);
+            row += cwx[n] * fetch_chroma(first, second, x, y, layout);
         }
         chroma += cwy[m] * row;
     }
 
     float4 ycc = float4(luma, chroma, 1.0);
     float3 rgb = saturate(float3(dot(colour[0], ycc), dot(colour[1], ycc), dot(colour[2], ycc)));
-    return float4(pow(rgb, misc.xxx), 1.0);
+    return pow(rgb, misc.xxx);
+}
+
+float4 ps_main(VertexOut i) : SV_Target {
+    return float4(shade(first, second, source_uv(i.uv), int(misc.y + 0.5)), 1.0);
+}
+
+// ---------------------------------------------------------------- Frame generation's blend mode
+//
+// While Frame generation is On (docs/spec/v1.md §3.3, §3.4; ADR 0003), each refresh runs this
+// second mode of the same pass: the picture at the refresh's phase between the new frames A and B,
+// sampled along the motion field the pre-pass (`framegen.hlsl`) wrote, then the steps above.
+// Guards: a scene cut shows A, then B; a fade the vectors don't explain and low-confidence pixels
+// fall back to a blend; still pixels (HUD, text) keep a zero vector; where the two warps disagree
+// (occlusion) the nearer frame's warp counts. The warped samples are fetched only where a pixel
+// moves. A and B stay in their own planes (B in t0/t1, as in `ps_main`; A in t2/t3).
+
+cbuffer Gen : register(b1) {
+    float4 gen; // x phase (0 = A, 1 = B), y the field is this pair's (1/0)
+};
+
+Texture2D<float4> a_first : register(t2);
+Texture2D<float4> a_second : register(t3);
+Texture2D<float4> flow : register(t4);         // per half-res pixel: A → B motion in UV, z match cost
+Texture2D<float4> global_stats : register(t5); // mean A, mean B, mean |A − B|, mean block residual
+
+// Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5 (#258); tuned again in the
+// hands-on checks.
+static const float CUT = 0.16;    // mean |A − B| at 1/16 res: a scene cut (without a field)
+static const float CUT_MC = 0.07; // mean block residual at the best vectors: a scene cut
+static const float FADE = 0.012;  // |mean A − mean B|: a fade, where motion is unreliable
+
+float luma_of(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+float4 ps_blend(VertexOut i) : SV_Target {
+    int layout = int(misc.y + 0.5);
+    float2 src = source_uv(i.uv);
+    float t = gen.x;
+    float3 b0 = shade(first, second, src, layout);
+    if (t >= 1.0) return float4(b0, 1.0);
+    float3 a0 = shade(a_first, a_second, src, layout);
+    if (t <= 0.0) return float4(a0, 1.0);
+    float4 g = global_stats.Load(int3(0, 0, 0));
+    // A cut leaves a large residual even at the best vectors; a fast pan doesn't.
+    bool cut = g.w >= 0.0 ? (g.w > CUT_MC && g.z > CUT * 0.5) : g.z > CUT;
+    if (cut) return float4(t < 0.5 ? a0 : b0, 1.0);
+    float3 blend = lerp(a0, b0, t);
+    if (gen.y < 0.5) return float4(blend, 1.0);
+    float4 f = flow.SampleLevel(bilinear, src, 0);
+    float2 v = f.xy;
+    // Low confidence: a poor best match.
+    float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
+    // A fade: the brightness moves and motion compensation doesn't explain the change (a pan
+    // from sky to shade moves the brightness too, but its residual drops at the right vectors).
+    float unexplained = g.w >= 0.0 ? saturate((g.w / max(g.z, 1e-4) - 0.4) / 0.3) : 1.0;
+    conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE) * unexplained;
+    // A pixel that didn't change (HUD, text over a moving world): no warp.
+    float still = 1.0 - saturate((abs(luma_of(a0) - luma_of(b0)) - 0.012) / 0.03);
+    float w = conf * (1.0 - still);
+    float2 vpx = v * sizes.xy;
+    float3 o = blend;
+    [branch] if (w > 0.002 && dot(vpx, vpx) > 0.01) {
+        float3 a = shade(a_first, a_second, src - t * v, layout);
+        float3 b = shade(first, second, src + (1.0 - t) * v, layout);
+        // The two warps disagree (occlusion, a wrong vector): trust the nearer frame's warp.
+        float disagree = saturate((abs(luma_of(a) - luma_of(b)) - 0.06) / 0.08);
+        float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
+        o = lerp(blend, warped, w);
+    }
+    return float4(o, 1.0);
 }

@@ -52,6 +52,8 @@ pub struct Sound {
     echo: EchoGuard,
     /// The mute the guard just set, for the app to remember.
     mute_change: Option<bool>,
+    /// Frame generation's sound delay (#265), in ms.
+    frame_generation_ms: u32,
 }
 
 impl Sound {
@@ -86,7 +88,7 @@ impl Sound {
         // The echo guard (#112): the computer's own mic through its own speakers starts muted,
         // before a single sample plays, unless the person already unmuted this route.
         let echoing = echo::echoes(pipeline::kind(Some(&input), true), pipeline::kind(output.as_deref(), false));
-        let mut mix = mix(setup);
+        let mut mix = self.mix(setup);
         let (muted, change) = self.echo.start((input.clone(), output.clone()), echoing, mix.muted);
         mix.muted = muted;
         if change.is_some() {
@@ -129,8 +131,20 @@ impl Sound {
     /// Volume, mute or the A/V sync offset changed.
     pub fn set_mix(&self, setup: &Setup) {
         if let Some(p) = &self.pipeline {
-            p.set_mix(mix(setup));
+            p.set_mix(self.mix(setup));
         }
+    }
+
+    /// Frame generation's sound delay changed (a new lock, or it stopped holding the picture).
+    pub fn set_frame_generation_ms(&mut self, ms: u32, setup: &Setup) {
+        if ms != self.frame_generation_ms {
+            self.frame_generation_ms = ms;
+            self.set_mix(setup);
+        }
+    }
+
+    fn mix(&self, setup: &Setup) -> Mix {
+        Mix { volume: setup.audio.volume, muted: setup.audio.muted, offset_ms: setup.delay.av_sync_offset_ms, frame_generation_ms: self.frame_generation_ms }
     }
 
     /// Twice a second. A dropout while sound is arriving doubles the output's buffer, which is
@@ -187,7 +201,4 @@ impl Sound {
     }
 }
 
-fn mix(setup: &Setup) -> Mix {
-    Mix { volume: setup.audio.volume, muted: setup.audio.muted, offset_ms: setup.delay.av_sync_offset_ms }
-}
 

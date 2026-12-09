@@ -62,6 +62,9 @@ pub struct Setup {
     /// Stay awake (#256): keeps the screen and the computer awake for as long as xReveal is open.
     /// Off unless turned on.
     pub stay_awake: bool,
+    /// Frame generation (#265, docs/spec/v1.md §3.3): in-between frames that fill the monitor's
+    /// refresh. Off unless turned on.
+    pub frame_generation: bool,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -87,6 +90,7 @@ impl Default for Setup {
             whats_new_seen: None,
             drawer_swipe: true,
             stay_awake: false,
+            frame_generation: false,
             updates: crate::update::Updates::default(),
         }
     }
@@ -726,6 +730,23 @@ mod tests {
         save(&dir.file(), &on).unwrap();
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("stay-awake = true"), "{text}");
+        assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
+    }
+
+    #[test]
+    fn frame_generation_is_off_unless_the_file_turns_it_on() {
+        assert!(!Setup::default().frame_generation, "Off by default (#265)");
+        let dir = TempDir::new("frame-generation");
+        std::fs::write(dir.file(), "version = 1
+").unwrap();
+        let Loaded::Setup(setup) = load(&dir.file()) else { panic!("should load") };
+        assert!(!setup.frame_generation, "a file from before Frame generation reads as Off");
+        let text = toml::to_string(&Setup::default()).unwrap();
+        assert!(text.contains("frame-generation = false"), "saved at the top level: {text}");
+        let on = Setup { frame_generation: true, ..Setup::default() };
+        save(&dir.file(), &on).unwrap();
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("frame-generation = true"), "{text}");
         assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
     }
 

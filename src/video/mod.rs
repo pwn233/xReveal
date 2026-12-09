@@ -2,6 +2,7 @@
 
 pub mod fill;
 pub mod flat;
+pub mod framegen;
 pub mod gpu_time;
 #[cfg(any(target_os = "windows", test))]
 pub mod mjpeg;
@@ -23,6 +24,19 @@ pub struct VideoShared {
     pub flat: Mutex<flat::FlatWatch>,
     /// The video pass's own GPU time (#218; macOS only for now).
     pub gpu: Mutex<gpu_time::GpuTime>,
+    /// Frame generation (#265): whether it's wanted, and what the video thread is doing with it.
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
+    pub framegen: Mutex<FrameGenShared>,
+}
+
+/// Frame generation between the UI and the video thread.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
+pub struct FrameGenShared {
+    /// The setting (the UI writes it).
+    pub on: bool,
+    /// What the video thread is doing (it writes it).
+    pub state: framegen::State,
 }
 
 /// Locks a mutex, ignoring poisoning (a panicked holder can't leave these in a broken state).

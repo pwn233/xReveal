@@ -200,6 +200,8 @@ pub struct XReveal {
     /// Held while Stay awake is On (#256): the screen and the computer.
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     stay_awake: Option<crate::platform::StayAwake>,
+    /// What Frame generation was doing at the last look (#265): its hint line follows it.
+    frame_generation: crate::video::framegen::State,
     /// Times the window was drawn since the last check, to notice when the UI goes still (#225).
     renders: u32,
     /// The wanted card was unplugged: open it again as soon as it is back.
@@ -319,6 +321,7 @@ impl XReveal {
             display_awake: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             stay_awake: None,
+            frame_generation: Default::default(),
             unplugged: false,
             next_retry: None,
             taken_over: None,
@@ -331,6 +334,7 @@ impl XReveal {
         // From launch, before any access screen, as soon as the Remembered setup is read (#256).
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         this.apply_stay_awake();
+        this.apply_frame_generation();
         let follow = cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             let placed = (window.bounds(), window.viewport_size(), window.scale_factor());
             if placed == this.placed {
@@ -381,7 +385,13 @@ impl XReveal {
         this._signal_watch = Some(cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(500)).await;
-                if this.update_in(cx, |this, window, cx| this.watch_signal(window, cx)).is_err() {
+                if this
+                    .update_in(cx, |this, window, cx| {
+                        this.watch_signal(window, cx);
+                        this.follow_frame_generation(window, cx);
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -537,6 +547,9 @@ impl XReveal {
             "late": stats.late,
             // The video pass's own GPU share over the last 5 s (#218); null on Windows.
             "gpu_pct": self.gpu_pct(),
+            // Frame generation (#265), added: "Off", "Finding", "Generating" or "NothingToAdd",
+            // with the Game frame rate, the shown rate and the added lag while it generates.
+            "frame_generation": frame_generation_json(self.frame_generation_state()),
             // The overlay's latency rows (#221): xReveal's share [p50, p99] in ms, and launch → the
             // first presented frame (from the access grant when xReveal had to wait for it).
             "share_ms": stats.arrival_to_screen.map(|(p50, p99)| [p50, p99]),
@@ -773,6 +786,47 @@ impl XReveal {
         }
     }
 
+    /// Hands the Frame generation setting to the video thread (#265). Windows only for now: the
+    /// Mac port follows once it's measured on the M3, and the row is hidden there.
+    fn apply_frame_generation(&mut self) {
+        #[cfg(target_os = "windows")]
+        if let Some(video) = &self.video {
+            video.set_frame_generation(self.store.setup.frame_generation);
+        }
+    }
+
+    /// Twice a second: Frame generation's sound delay follows its lock (it changes only when the
+    /// cadence locks again), and its hint line follows what it's doing while the drawer shows.
+    fn follow_frame_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let state = self.frame_generation_state();
+        let buffering = self.store.setup.delay.buffering_frames.min(2) as f64 * self.capture_interval();
+        self.sound.set_frame_generation_ms(state.sound_delay_ms(buffering), &self.store.setup);
+        let changed = crate::video::framegen::hint_line(state) != crate::video::framegen::hint_line(self.frame_generation);
+        self.frame_generation = state;
+        if changed && self.drawer_open {
+            self.refresh_drawer(window, cx);
+        }
+    }
+
+    fn frame_generation_state(&self) -> crate::video::framegen::State {
+        #[cfg(target_os = "windows")]
+        if let Some(video) = &self.video {
+            return video.frame_generation();
+        }
+        crate::video::framegen::State::Off
+    }
+
+    /// The Video format's frame interval: what Buffering's frames are counted in.
+    fn capture_interval(&self) -> f64 {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some((_, format)) = self.video.as_ref().and_then(|v| v.current())
+            && format.fps > 0.0
+        {
+            return 1.0 / format.fps;
+        }
+        1.0 / 60.0
+    }
+
     /// Gives back the window-size drawables GPUI's layer piles up while the UI animates (#225):
     /// the drawer sliding, the update tip fading, What's new. Kept, they put ~50 MB on the
     /// footprint until the window is resized. Still, the window is drawn a few times a second (the
@@ -945,6 +999,8 @@ impl XReveal {
             side: setup.drawer_side,
             swipe: setup.drawer_swipe,
             stay_awake: setup.stay_awake,
+            frame_generation: setup.frame_generation,
+            frame_generation_state: self.frame_generation_state(),
             check_updates: setup.updates.check,
             update: setup.updates.offer(crate::whats_new::VERSION).map(|v| (v.to_owned(), setup.updates.notes.clone())),
             update_check: self.update_check,
@@ -1781,6 +1837,10 @@ impl XReveal {
                 self.refresh_drawer(window, cx);
             }
             DrawerEvent::Swipe(on) => self.store.update(|s| s.drawer_swipe = on),
+            DrawerEvent::FrameGeneration(on) => {
+                self.store.update(|s| s.frame_generation = on);
+                self.apply_frame_generation();
+            }
             DrawerEvent::StayAwake(on) => {
                 self.store.update(|s| s.stay_awake = on);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2070,7 +2130,21 @@ impl XReveal {
             hiccups: self.hiccups.last_minute(now),
             strip: self.hiccups.strip(now),
             to_picture: crate::video::time_to_picture(crate::video::FIRST_PRESENT.get().copied(), crate::video::ACCESS_GRANTED.get().copied()),
+            frame_generation: self.frame_generation_state().rates(),
         }
+    }
+}
+
+/// Frame generation's part of the driver's `state` (#265).
+fn frame_generation_json(state: crate::video::framegen::State) -> serde_json::Value {
+    use crate::video::framegen::State;
+    match state {
+        State::Off => serde_json::json!({ "state": "Off" }),
+        State::Finding => serde_json::json!({ "state": "Finding" }),
+        State::Generating { game, shown, added } => {
+            serde_json::json!({ "state": "Generating", "game_fps": game, "shown_fps": shown, "added_ms": added * 1000.0 })
+        }
+        State::NothingToAdd { game } => serde_json::json!({ "state": "NothingToAdd", "game_fps": game }),
     }
 }
 
