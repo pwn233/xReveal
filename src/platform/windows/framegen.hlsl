@@ -88,7 +88,8 @@ float3 fetch_mid(int2 p, float2 size);
 #endif
 
 // Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5.
-static const float CUT = 0.16;          // mean |A - B| at 1/16 res: a scene cut
+static const float CUT = 0.16;          // mean |A - B| at 1/16 res: a scene cut (no motion field)
+static const float CUT_MC = 0.07;       // mean block residual after motion compensation: a cut
 static const float MOTION = 0.045;      // Blend: mean |A - B| above this shows the nearest real frame
 static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow is unreliable
 
@@ -101,7 +102,10 @@ float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, 
     float3 nearest = t < 0.5 ? a0 : b0;
     if (t <= 0.0) return a0;
     if (t >= 1.0) return b0;
-    if (g.z > CUT && ((guards & 4) || mode == 1)) return nearest;
+    // g.w: mean block residual after motion compensation (-1 without a field). A cut leaves a large
+    // residual even at the best vectors; a fast pan doesn't.
+    bool cut = g.w >= 0.0 ? (g.w > CUT_MC && g.z > CUT * 0.5) : g.z > CUT;
+    if (cut && ((guards & 4) || mode == 1)) return nearest;
     float3 blend = lerp(a0, b0, t);
     if (mode == 1 || !flow_ok) {
         return g.z > MOTION ? nearest : blend;
@@ -109,7 +113,10 @@ float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, 
     float4 f = field.SampleLevel(bilinear, src * fscale, 0);
     float2 v = f.xy;
     float conf = (guards & 1) ? 1.0 - saturate((f.z - 0.02) / 0.06) : 1.0;
-    if (guards & 4) conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
+    // A fade: the brightness moves and motion compensation doesn't explain the change (a pan from
+    // sky to shade moves the brightness too, but its residual drops at the right vectors).
+    float unexplained = g.w >= 0.0 ? saturate((g.w / max(g.z, 1e-4) - 0.4) / 0.3) : 1.0;
+    if (guards & 4) conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE) * unexplained;
     // A pixel that didn't change (HUD, text over a moving world): no warp.
     float still = (guards & 2) ? 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03) : 0.0;
     float w = conf * (1.0 - still);
@@ -219,16 +226,24 @@ void cs_luma_down(uint3 id : SV_DispatchThreadID) {
     out_lum[id.xy] = l * 0.25;
 }
 
-// Mean A, mean B and mean |A - B| over the coarsest level, in one group.
-groupshared float3 gs_sum[256];
+// Mean A, mean B and mean |A - B| over the coarsest level, in one group; and, when a block field
+// is bound (cs_extra.x), its mean best-match residual (else -1).
+groupshared float4 gs_sum[256];
 [numthreads(256, 1, 1)]
 void cs_global(uint3 tid : SV_GroupThreadID) {
     uint w = uint(cs_size.z), h = uint(cs_size.w), n = w * h;
-    float3 s = 0.0;
+    float4 s = 0.0;
     for (uint i = tid.x; i < n; i += 256) {
         int3 p = int3(i % w, i / w, 0);
         float a = lum_a.Load(p), b = lum_b.Load(p);
-        s += float3(a, b, abs(a - b));
+        s.xyz += float3(a, b, abs(a - b));
+    }
+    uint fw = 1, fh = 1;
+    if (cs_extra.x > 0.5) {
+        parent.GetDimensions(fw, fh);
+        for (uint j = tid.x; j < fw * fh; j += 256) {
+            s.w += parent.Load(int3(j % fw, j / fw, 0)).z;
+        }
     }
     gs_sum[tid.x] = s;
     GroupMemoryBarrierWithGroupSync();
@@ -236,7 +251,7 @@ void cs_global(uint3 tid : SV_GroupThreadID) {
         if (tid.x < k) gs_sum[tid.x] += gs_sum[tid.x + k];
         GroupMemoryBarrierWithGroupSync();
     }
-    if (tid.x == 0) out_global[uint2(0, 0)] = float4(gs_sum[0] / float(n), 0.0);
+    if (tid.x == 0) out_global[uint2(0, 0)] = float4(gs_sum[0].xyz / float(n), cs_extra.x > 0.5 ? gs_sum[0].w / float(fw * fh) : -1.0);
 }
 
 // Mean |A(x - v/2) - B(x + v/2)| over one 8x8 block whose first texel centre is `origin` (UV).

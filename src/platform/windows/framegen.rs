@@ -960,10 +960,10 @@ impl FrameGen {
         let mut scored = false;
         if let Some(score) = sized.score.as_ref().filter(|_| self.count >= 3 && mode != Mode::Off && (!nv12 || self.hist.len() >= 2)) {
             let (la, lb) = (&sized.lum[prev2], &sized.lum[cur]);
-            self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &score.global), (1, 1))?;
             self.motion_field(ctx, sized, la, lb, None, &score.block_old, l0)?;
             let history = self.history.then_some((last_block, 2.0));
             self.motion_field(ctx, sized, la, lb, history, &score.block_new, l0)?;
+            self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [1.0, 0.0, 0.0, 0.0], &[(5, &la[top]), (6, &lb[top]), (7, &score.block_new)], (2, &score.global), (1, 1))?;
             self.dispatch(ctx, &self.select, [la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], &[(5, &la[0]), (6, &lb[0]), (7, &score.block_new)], (1, &score.dense), (la[0].w.div_ceil(8), la[0].h.div_ceil(8)))?;
             unsafe {
                 ctx.ClearUnorderedAccessViewUint(&score.uav, &[0; 4]);
@@ -1014,12 +1014,15 @@ impl FrameGen {
         self.flow_valid = false;
         if self.count >= 2 {
             let (la, lb) = (&sized.lum[prev], &sized.lum[cur]);
-            self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &self.global), (1, 1))?;
+            if mode != Mode::Flow {
+                self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &self.global), (1, 1))?;
+            }
             if mode == Mode::Flow {
                 let new_block = 1 - self.block_cur;
                 let history = self.history.then_some((&sized.block[self.block_cur], 1.0));
                 self.motion_field(ctx, sized, la, lb, history, &sized.block[new_block], l0)?;
                 self.dispatch(ctx, &self.select, [la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], &[(5, &la[0]), (6, &lb[0]), (7, &sized.block[new_block])], (1, &sized.dense), (la[0].w.div_ceil(8), la[0].h.div_ceil(8)))?;
+                self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [1.0, 0.0, 0.0, 0.0], &[(5, &la[top]), (6, &lb[top]), (7, &sized.block[new_block])], (2, &self.global), (1, 1))?;
                 self.block_cur = new_block;
                 self.history = true;
                 self.flow_valid = true;
