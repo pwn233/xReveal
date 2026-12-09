@@ -234,8 +234,7 @@ pub mod hints {
     #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION: &str =
         "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
-    pub const FRAME_GENERATION_TARGET: &str = "How many pictures a second to show. Your refresh fills your screen; a lower number makes fewer in-between frames.";
-    pub const CUSTOM_TARGET: &str = "Pictures a second, such as 60.";
+    pub const FRAME_GENERATION_TARGET: &str = "Pictures a second. Your refresh fills your screen; a lower number, such as 60, makes fewer in-between frames.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
     pub const CHECK_UPDATES: &str = "Once a day, xReveal asks GitHub whether there's a newer version. Nothing else is sent.";
@@ -766,9 +765,6 @@ impl SettingsDrawer {
         #[cfg(not(target_os = "macos"))]
         {
             out.push(self.frame_generation_setting(cx));
-            if self.model.frame_generation {
-                out.extend(self.frame_generation_target_settings(cx));
-            }
         }
         out.push(self.stats_settings(cx));
         let stay_awake = chips(
@@ -792,13 +788,16 @@ impl SettingsDrawer {
             cx.listener(|this, i: &usize, _, cx| this.set_frame_generation(*i == 0, cx)),
         );
         let line = if self.model.frame_generation { crate::video::framegen::hint_line(self.model.frame_generation_state) } else { None };
-        setting_lines("Frame generation", hints::FRAME_GENERATION, on_off, None, line)
+        let target = self.model.frame_generation.then(|| self.frame_generation_target(cx));
+        setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, target)
     }
 
-    /// Frame generation's Target, while it's On: the refresh, or a Custom rate typed in, with a
-    /// warning when the screen can't show it, or only unevenly.
+    /// Frame generation's Target, inside its setting while it's On: Your refresh, or a Custom
+    /// rate typed in beside the chips, with a warning when the screen can't show it, or only
+    /// unevenly.
     #[cfg(not(target_os = "macos"))]
-    fn frame_generation_target_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn frame_generation_target(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = theme::palette();
         let target = self.model.frame_generation_target;
         let which = chips(
             "frame-generation-target",
@@ -806,13 +805,29 @@ impl SettingsDrawer {
             target.is_some() as usize,
             cx.listener(|this, i: &usize, _, cx| this.choose_frame_generation_target(*i == 1, cx)),
         );
-        let mut out = vec![setting("Target", hints::FRAME_GENERATION_TARGET, which)];
-        if let Some(fps) = target {
-            let input = div().w(px(140.)).child(NumberInput::new(&self.target_input).suffix(div().text_xs().child("fps")));
-            let warning = self.model.frame_generation_refresh.and_then(|hz| crate::video::framegen::target_warning(fps, hz));
-            out.push(setting_lines("Custom target", hints::CUSTOM_TARGET, input, None, warning));
-        }
-        out
+        let warning = target.zip(self.model.frame_generation_refresh).and_then(|(fps, hz)| crate::video::framegen::target_warning(fps, hz));
+        let focused = nav::focused("Target") || nav::focused("Custom target");
+        div()
+            .mt_1()
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(if focused { pal.accent } else { pal.line })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Target"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_2()
+                    .child(which)
+                    .when(target.is_some(), |d| d.child(div().w(px(112.)).child(NumberInput::new(&self.target_input).suffix(div().text_xs().child("fps"))))),
+            )
+            .child(hint(hints::FRAME_GENERATION_TARGET))
+            .children(warning.map(warn))
+            .into_any_element()
     }
 
     /// Your refresh, or Custom at the rate last typed in.
@@ -1425,6 +1440,11 @@ fn setting_with(title: &'static str, hint_text: &'static str, control: impl Into
 
 /// A setting whose hint has a second, live `line` under its fixed sentence.
 fn setting_lines(title: &'static str, hint_text: &'static str, control: impl IntoElement, badge: Option<AnyElement>, line: Option<String>) -> AnyElement {
+    setting_parts(title, hint_text, control, badge, line, None)
+}
+
+/// A setting with something more of its own under its hint (Frame generation's Target).
+fn setting_parts(title: &'static str, hint_text: &'static str, control: impl IntoElement, badge: Option<AnyElement>, line: Option<String>, more: Option<AnyElement>) -> AnyElement {
     let pal = theme::palette();
     let focused = nav::focused(title);
     div()
@@ -1447,6 +1467,7 @@ fn setting_lines(title: &'static str, hint_text: &'static str, control: impl Int
         .child(control)
         .child(hint(hint_text))
         .children(line.map(|line| div().w_full().text_xs().line_height(px(16.)).text_color(pal.secondary).child(line)))
+        .children(more)
         .into_any_element()
 }
 
