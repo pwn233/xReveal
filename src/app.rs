@@ -549,7 +549,7 @@ impl XReveal {
             "gpu_pct": self.gpu_pct(),
             // Frame generation (#265), added: "Off", "Finding", "Generating" or "NothingToAdd",
             // with the Game frame rate, the shown rate and the added lag while it generates.
-            "frame_generation": frame_generation_json(self.frame_generation_state()),
+            "frame_generation": frame_generation_json(self.frame_generation_state(), self.frame_generation_refresh()),
             // The overlay's latency rows (#221): xReveal's share [p50, p99] in ms, and launch → the
             // first presented frame (from the access grant when xReveal had to wait for it).
             "share_ms": stats.arrival_to_screen.map(|(p50, p99)| [p50, p99]),
@@ -2150,16 +2150,21 @@ impl XReveal {
 }
 
 /// Frame generation's part of the driver's `state` (#265).
-fn frame_generation_json(state: crate::video::framegen::State) -> serde_json::Value {
+fn frame_generation_json(state: crate::video::framegen::State, refresh_hz: Option<f64>) -> serde_json::Value {
     use crate::video::framegen::State;
-    match state {
+    let mut json = match state {
         State::Off => serde_json::json!({ "state": "Off" }),
         State::Finding => serde_json::json!({ "state": "Finding" }),
         State::Generating { game, shown, added } => {
             serde_json::json!({ "state": "Generating", "game_fps": game, "shown_fps": shown, "added_ms": added * 1000.0 })
         }
         State::NothingToAdd { game, .. } => serde_json::json!({ "state": "NothingToAdd", "game_fps": game }),
+    };
+    // The refresh it paces to, once it has run (#265).
+    if let Some(hz) = refresh_hz {
+        json["refresh_hz"] = serde_json::json!(hz);
     }
+    json
 }
 
 /// How far from the window's side the performance box sits: clear of the drawer when it is open

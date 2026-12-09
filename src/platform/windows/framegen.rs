@@ -270,7 +270,7 @@ struct Generator<'s> {
     /// A's upload planes; B's are the renderer's own.
     a_planes: Option<Planes>,
     /// The Video format the history and the cadence are for.
-    format: Option<(PixelFormat, u32, u32)>,
+    format: Option<(PixelFormat, u32, u32, u64)>,
     cadence: Cadence,
     clock: GameClock,
     /// The last new frame's luma grid, for the repeat test.
@@ -398,7 +398,9 @@ impl<'s> Generator<'s> {
             self.hold = Some(Hold::for_lock(rate, self.lags.make_contiguous(), self.refresh.period()));
         }
         let hold = self.hold.expect("set above");
-        State::Generating { game: rate, shown: self.shown_fps.unwrap_or(fill), added: hold.lag }
+        // A window on a slower second screen still wakes at the main screen's rate, and the extra
+        // presents never reach the screen: what's shown is at most its own refresh.
+        State::Generating { game: rate, shown: self.shown_fps.map_or(fill, |shown| shown.min(fill)), added: hold.lag }
     }
 
     /// Back to Off: the last picture stays as it is; everything made here goes.
@@ -432,7 +434,9 @@ impl<'s> Generator<'s> {
     /// moment of a capture that counts as a new game frame.
     fn judge(&mut self, frame: &Frame) -> Option<f64> {
         let f = frame.format;
-        let key = (f.pixel_format, f.width, f.height);
+        // The frame rate is part of it: 1440p30 -> 1440p25 kept the 30 fps lock for seconds, and
+        // new frames came in at 25 against a 30 fps clock, each one counted late (#265).
+        let key = (f.pixel_format, f.width, f.height, (f.fps * 1000.0).round() as u64);
         if self.format != Some(key) {
             // A new Video format or Source: the history goes and the cadence locks again.
             let reset = rules::reset_for(rules::Event::NewFormat);
