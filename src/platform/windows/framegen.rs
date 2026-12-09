@@ -29,7 +29,7 @@ use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, DXGI_PRESENT};
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObjectEx};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F9};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-use windows::core::{PCSTR, Result, s};
+use windows::core::{Interface, PCSTR, Result, s};
 
 use super::super::media::{Frame, host_seconds};
 use super::{Renderer, layout};
@@ -41,6 +41,9 @@ use crate::video::{VideoShared, lock};
 
 const SHADER: &str = include_str!("framegen.hlsl");
 const LEVELS: usize = 4;
+/// Score counters: see `cs_score`.
+const SCORE: usize = 17;
+const VARIANTS: [&str; 5] = ["repeat", "blend", "flow1", "flow2", "flow2raw"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -241,7 +244,7 @@ impl Sized {
                 let mut buffer = None;
                 device.CreateBuffer(
                     &D3D11_BUFFER_DESC {
-                        ByteWidth: 64,
+                        ByteWidth: 128,
                         Usage: D3D11_USAGE_DEFAULT,
                         BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
                         MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
@@ -258,7 +261,7 @@ impl Sized {
                         Format: DXGI_FORMAT_R32_TYPELESS,
                         ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
                         Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
-                            Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: 16, Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32 },
+                            Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: 32, Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32 },
                         },
                     }),
                     Some(&mut uav),
@@ -267,7 +270,7 @@ impl Sized {
                 for _ in 0..4 {
                     let mut b = None;
                     device.CreateBuffer(
-                        &D3D11_BUFFER_DESC { ByteWidth: 64, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() },
+                        &D3D11_BUFFER_DESC { ByteWidth: 128, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() },
                         None,
                         Some(&mut b),
                     )?;
@@ -358,6 +361,7 @@ struct FrameGen {
     timings: Vec<Timing>,
     next_timing: usize,
     pending: VecDeque<(u32, Stamps)>,
+    cadence: Vec<u8>,
     last_sync: Option<(u32, f64)>,
     period: f64,
 }
@@ -416,6 +420,33 @@ fn write<T: Copy>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, value: &
         context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
         std::ptr::copy_nonoverlapping(value as *const T as *const u8, mapped.pData as *mut u8, size_of::<T>());
         context.Unmap(buffer, 0);
+    }
+    Ok(())
+}
+
+/// PROTOTYPE debugging: a texture's bytes, after a `w h bytes-per-texel` line.
+fn dump(device: &ID3D11Device, ctx: &ID3D11DeviceContext, t: &Tex, path: &std::path::Path) -> Result<()> {
+    unsafe {
+        let resource = t.srv.GetResource()?;
+        let texture: ID3D11Texture2D = resource.cast()?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        texture.GetDesc(&mut desc);
+        let bpp = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT { 8 } else { 4 };
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        let mut staging = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+        let staging = staging.expect("created");
+        ctx.CopyResource(&staging, &texture);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+        let mut out = format!("{} {} {}\n", desc.Width, desc.Height, bpp).into_bytes();
+        for y in 0..desc.Height as usize {
+            out.extend_from_slice(std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize), desc.Width as usize * bpp));
+        }
+        ctx.Unmap(&staging, 0);
+        let _ = std::fs::write(path, out);
     }
     Ok(())
 }
@@ -499,6 +530,7 @@ impl FrameGen {
                 timings,
                 next_timing: 0,
                 pending: VecDeque::new(),
+                cadence: Vec::new(),
                 last_sync: None,
                 period: 0.0,
             })
@@ -727,7 +759,22 @@ impl FrameGen {
         // Source clock: median interval, phase-locked gently to the raw captures.
         let capture = frame.stamps.capture;
         if std::env::var_os("XREVEAL_FRAMEGEN_DEBUG").is_some() {
-            eprintln!("fgdbg capture {:.6} arrival {:.6} delta {:.3} ms", capture, frame.stamps.arrival, self.b.map_or(0.0, |b| (capture - b.stamps.capture) * 1000.0));
+            // Cadence: mean |luma change| from the last frame on a 96x54 grid (0 = a repeated frame).
+            let fmt = frame.format;
+            let step = if fmt.pixel_format == super::super::media::PixelFormat::Yuy2 { 2 } else { 1 };
+            let grid: Vec<u8> = frame.with_pixels(|bytes, pitch| {
+                let mut g = Vec::with_capacity(96 * 54);
+                for gy in 0..54 {
+                    for gx in 0..96 {
+                        let (x, y) = (gx * fmt.width as usize / 96, gy * fmt.height as usize / 54);
+                        g.push(bytes.get(y * pitch + x * step).copied().unwrap_or(0));
+                    }
+                }
+                g
+            }).unwrap_or_default();
+            let diff = self.cadence.iter().zip(&grid).map(|(a, b)| (*a as i32 - *b as i32).unsigned_abs() as f64).sum::<f64>() / grid.len() as f64;
+            eprintln!("fgdbg capture {:.6} delta {:.3} ms change {:.2}", capture, self.b.map_or(0.0, |b| (capture - b.stamps.capture) * 1000.0), diff);
+            self.cadence = grid;
         }
         if let Some(b) = self.b {
             let raw = capture - b.stamps.capture;
@@ -807,6 +854,17 @@ impl FrameGen {
                 }
             }
         }
+        if scored && self.count.is_multiple_of(250) && self.count <= 1000
+            && let Some(dir) = std::env::var_os("XREVEAL_FRAMEGEN_DUMP")
+        {
+            let sized = self.sized.as_ref().expect("made above");
+            let score = sized.score.as_ref().expect("scored");
+            let dir = std::path::PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&dir);
+            for (name, t) in [("n0", &sized.rgb[prev2]), ("n1", &sized.rgb[prev]), ("n2", &sized.rgb[cur]), ("dense", &score.dense), ("block", &score.block_new), ("block_old", &score.block_old)] {
+                let _ = dump(&self.device, &r.context, t, &dir.join(format!("{}-{name}.raw", self.count)));
+            }
+        }
         if scored {
             let score = self.sized.as_mut().and_then(|s| s.score.as_mut()).expect("checked");
             score.staging[score.next].1 = true;
@@ -865,7 +923,7 @@ impl FrameGen {
                 if ctx.Map(&*buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)).is_err() {
                     continue;
                 }
-                let v = std::slice::from_raw_parts(mapped.pData as *const u32, 9);
+                let v = std::slice::from_raw_parts(mapped.pData as *const u32, SCORE);
                 for (acc, x) in report.score.iter_mut().zip(v) {
                     *acc += *x as u64;
                 }
@@ -954,17 +1012,24 @@ struct Report {
     started: Instant,
     /// Held-out score sums: |error| x 1000 for repeat, Blend, first Flow, new Flow; the same four
     /// as pixels > 20/255 off; samples.
-    score: [u64; 9],
-    score_logged: [u64; 9],
+    score: [u64; SCORE],
+    score_logged: [u64; SCORE],
 }
 
-/// Mean error in 8-bit levels, and % of pixels more than 20/255 off, for the four variants.
-fn score_text(d: &[u64; 9]) -> Option<([f64; 4], [f64; 4])> {
-    let n = d[8] as f64;
+/// Per variant: mean error in 8-bit levels, % of pixels more than 20/255 off, mean error on moving
+/// pixels; and the moving share (%).
+fn score_text(d: &[u64; SCORE]) -> Option<([f64; 5], [f64; 5], [f64; 5], f64)> {
+    let n = d[16] as f64;
     if n == 0.0 {
         return None;
     }
-    Some((std::array::from_fn(|k| d[k] as f64 * 0.255 / n), std::array::from_fn(|k| d[4 + k] as f64 * 100.0 / n)))
+    let m = (d[15] as f64).max(1.0);
+    Some((
+        std::array::from_fn(|k| d[k] as f64 * 0.255 / n),
+        std::array::from_fn(|k| d[5 + k] as f64 * 100.0 / n),
+        std::array::from_fn(|k| d[10 + k] as f64 * 0.255 / m),
+        d[15] as f64 * 100.0 / n,
+    ))
 }
 
 fn mean(v: &[f64]) -> f64 {
@@ -977,11 +1042,11 @@ impl Report {
             let new = !std::path::Path::new(&path).exists();
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
             if new {
-                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50,score_samples,err_repeat,err_blend,err_flow1,err_flow2,bad_repeat,bad_blend,bad_flow1,bad_flow2");
+                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50,score_samples,moving_pct,err_repeat,err_blend,err_flow1,err_flow2,err_flow2raw,bad_repeat,bad_blend,bad_flow1,bad_flow2,bad_flow2raw,mov_repeat,mov_blend,mov_flow1,mov_flow2,mov_flow2raw");
             }
             Some(file)
         });
-        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now(), score: [0; 9], score_logged: [0; 9] }
+        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now(), score: [0; SCORE], score_logged: [0; SCORE] }
     }
 
     fn reset(&mut self) {
@@ -1020,24 +1085,32 @@ impl Report {
             )
         };
         let mut row = row;
-        if let Some((err, bad)) = score_text(&self.score) {
-            row += &format!(
-                " · held-out error (8-bit levels, % > 20): repeat {:.2} ({:.1}%) · blend {:.2} ({:.1}%) · flow v1 {:.2} ({:.1}%) · flow v2 {:.2} ({:.1}%)",
-                err[0], bad[0], err[1], bad[1], err[2], bad[2], err[3], bad[3]
-            );
+        if let Some((err, _, moving, _)) = score_text(&self.score) {
+            row += " · held-out error, all / moving pixels (8-bit levels):";
+            for k in 0..5 {
+                row += &format!(" {} {:.2}/{:.1}", VARIANTS[k], err[k], moving[k]);
+            }
         }
         *lock(&crate::video::PROTO_FG) = row;
-        let delta: [u64; 9] = std::array::from_fn(|k| self.score[k] - self.score_logged[k]);
+        let delta: [u64; SCORE] = std::array::from_fn(|k| self.score[k] - self.score_logged[k]);
         self.score_logged = self.score;
-        let (err, bad) = score_text(&delta).unwrap_or_default();
+        let scored = score_text(&delta);
+        let score_csv = match scored {
+            Some((err, bad, moving, share)) => format!(
+                "{},{share:.2},{},{},{}",
+                delta[16],
+                err.map(|x| format!("{x:.3}")).join(","),
+                bad.map(|x| format!("{x:.2}")).join(","),
+                moving.map(|x| format!("{x:.3}")).join(",")
+            ),
+            None => format!("0,0{}", ",".repeat(15)),
+        };
         if let Some(log) = self.log.as_mut() {
             let _ = writeln!(
                 log,
-                "{:.1},{},{real:.2},{shown:.2},{generated:.2},{draw:.4},{ingest:.4},{per_generated:.4},{busy:.3},{hold:.2},{c50:.2},{c99:.2},{share:.2},{},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2}",
+                "{:.1},{},{real:.2},{shown:.2},{generated:.2},{draw:.4},{ingest:.4},{per_generated:.4},{busy:.3},{hold:.2},{c50:.2},{c99:.2},{share:.2},{score_csv}",
                 self.started.elapsed().as_secs_f64(),
                 mode.name(),
-                delta[8],
-                err[0], err[1], err[2], err[3], bad[0], bad[1], bad[2], bad[3]
             );
         }
         self.reset();

@@ -67,7 +67,7 @@ static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow
 
 // The picture at phase t between rgb_a and rgb_b at source UV `src`. `field` holds A → B motion
 // in UV; `fscale` maps source UV onto it (1 for the per-pixel field).
-float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors) {
+float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors, bool raw = false) {
     float3 a0 = catmull_rom_5(rgb_a, src, size);
     float3 b0 = catmull_rom_5(rgb_b, src, size);
     float3 nearest = t < 0.5 ? a0 : b0;
@@ -84,6 +84,7 @@ float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, 
     conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
     float3 a = catmull_rom_5(rgb_a, src - t * v, size);
     float3 b = catmull_rom_5(rgb_b, src + (1.0 - t) * v, size);
+    if (raw) return lerp(a, b, t);
     // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
     float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
     float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
@@ -390,13 +391,14 @@ void cs_select(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV
 }
 
 // Score: N-2 (rgb_a) and N (rgb_b) interpolated at t = 0.5, against the real N-1, on every other
-// pixel in each direction. Sums |error| x 1000 in luma for: repeat, Blend, the first Flow
-// (block field, no history), the new Flow (history + per-pixel field); then the count of pixels
-// more than 20/255 off for each; then the samples.
-groupshared uint gs_acc[9];
+// pixel in each direction, for 5 variants: repeat, Blend, Flow v1 (block field, no history),
+// Flow v2, Flow v2 with every guard off. Sums: [0..5) |error| x 1000, [5..10) pixels more than
+// 20/255 off, [10..15) |error| x 1000 on moving pixels only (|N-2 - N| > 10/255), [15] moving
+// samples, [16] samples.
+groupshared uint gs_acc[17];
 [numthreads(8, 8, 1)]
 void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 9) gs_acc[gi] = 0;
+    if (gi < 17) gs_acc[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     float2 size = cs_size.zw;
     int2 p = int2(id.xy) * 2;
@@ -407,19 +409,24 @@ void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint ow, oh;
         flow_old.GetDimensions(ow, oh);
         float2 old_scale = cs_more.xy / 8.0 / float2(ow, oh);
-        float e[4];
+        bool moving = abs(luma(rgb_a.Load(int3(p, 0)).rgb) - luma(rgb_b.Load(int3(p, 0)).rgb)) > 0.04;
+        float e[5];
         e[0] = abs(luma(catmull_rom_5(rgb_a, src, size)) - real);
         e[1] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 1, false, g, false)) - real);
         e[2] = abs(luma(interpolate(flow_old, old_scale, src, 0.5, size, 2, true, g, false)) - real);
         e[3] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, g, false)) - real);
-        [unroll] for (int k = 0; k < 4; k++) {
-            InterlockedAdd(gs_acc[k], uint(e[k] * 1000.0 + 0.5));
-            InterlockedAdd(gs_acc[4 + k], e[k] > 0.08 ? 1u : 0u);
+        e[4] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, float4(0.5, 0.5, 0.0, 0.0), false, true)) - real);
+        [unroll] for (int k = 0; k < 5; k++) {
+            uint q = uint(e[k] * 1000.0 + 0.5);
+            InterlockedAdd(gs_acc[k], q);
+            InterlockedAdd(gs_acc[5 + k], e[k] > 0.08 ? 1u : 0u);
+            if (moving) InterlockedAdd(gs_acc[10 + k], q);
         }
-        InterlockedAdd(gs_acc[8], 1u);
+        if (moving) InterlockedAdd(gs_acc[15], 1u);
+        InterlockedAdd(gs_acc[16], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 9) {
+    if (gi < 17) {
         uint ignored;
         score_out.InterlockedAdd(gi * 4, gs_acc[gi], ignored);
     }
