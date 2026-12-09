@@ -17,6 +17,8 @@ pub const STANDARD_RATES: [f64; 6] = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0];
 pub const LOCK_WINDOW: f64 = 2.5;
 /// The share of new frames a rate's capture pattern must hold.
 pub const LOCK_FIT: f64 = 0.95;
+/// A gap between captures this many times the usual one is a stall.
+const STALL: f64 = 2.5;
 /// Enough new frames to tell a rate: this share of what the rate makes in the window.
 const ENOUGH: f64 = 0.8;
 /// A rate makes at most its own count of new frames; this much over it allows for the window's
@@ -116,6 +118,16 @@ fn fit(slots: &[f64], q: f64) -> f64 {
 pub fn judge(captures: &[f64], news: &[f64]) -> Verdict {
     let (Some(&first), Some(&last)) = (captures.first(), captures.last()) else { return Verdict::Keep };
     if captures.len() < 20 || last - first < LOCK_WINDOW * 0.95 {
+        return Verdict::Keep;
+    }
+    // A stall (the card or the console held frames back for a moment) says nothing about the
+    // game's cadence: it threw the captures' spacing off and locked to "29 fps" for a few
+    // seconds, with a second of no generation each way (#265). Keep the lock until it's out of
+    // the window.
+    let mut gaps: Vec<f64> = captures.windows(2).map(|w| w[1] - w[0]).collect();
+    gaps.sort_by(f64::total_cmp);
+    let typical = gaps[gaps.len() / 2];
+    if gaps.last().is_some_and(|g| *g > STALL * typical) {
         return Verdict::Keep;
     }
     let interval = (last - first) / (captures.len() - 1) as f64;
@@ -737,5 +749,14 @@ mod tests {
         assert_eq!(target_warning(180, 179.96), None);
         assert_eq!(target_warning(240, 180.0).as_deref(), Some("Above your screen's 180 Hz refresh: it shows at most 180 fps."));
         assert!(target_warning(100, 180.0).is_some_and(|w| w.starts_with("100 doesn't divide")));
+    }
+
+    #[test]
+    fn a_stall_in_the_captures_keeps_the_lock() {
+        // 30 fps captures for 2.5 s with every one new, but 120 ms with none in the middle.
+        let captures: Vec<f64> = (0..76).map(|i| i as f64 / 30.0).filter(|t| !(1.2..1.32).contains(t)).collect();
+        assert_eq!(judge(&captures, &captures), Verdict::Keep, "a stall isn't a slower game");
+        let steady: Vec<f64> = (0..76).map(|i| i as f64 / 30.0).collect();
+        assert!(matches!(judge(&steady, &steady), Verdict::Lock(rate) if (rate - 30.0).abs() < 0.5));
     }
 }
