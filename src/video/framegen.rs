@@ -35,7 +35,14 @@ pub const REPEAT_BIG_SHARE: f64 = 0.01;
 pub const BIG_CHANGE: u8 = 6;
 
 /// The safety added to the hold, on top of the late new frames' spread.
-const HOLD_SAFETY: f64 = 0.0005;
+const HOLD_SAFETY: f64 = 0.001;
+/// How late a new frame can come, against the typical one, and still be on time: the 95th
+/// percentile of the lags. A 30 fps game in a 50 fps capture lands new frames 0, 6.7 and 13.3 ms
+/// after their moments in turn, so a third of them are the latest; the 90th percentile happened
+/// to cover them and a slightly different lock didn't, and those frames were shown late (#265).
+const LATE: f64 = 0.95;
+/// How long the lags are measured on the locked clock before the hold is set.
+pub const SETTLE: f64 = 1.0;
 /// A game this close to the refresh already fills it.
 const FILLS_WITHIN: f64 = 1.0;
 
@@ -269,7 +276,7 @@ impl Hold {
         let mut lags: Vec<f64> = lags.iter().copied().filter(|l| l.is_finite()).collect();
         lags.sort_by(f64::total_cmp);
         let at = |p: f64| if lags.is_empty() { 0.0 } else { lags[((lags.len() - 1) as f64 * p).round() as usize] };
-        let (typical, late) = (at(0.5), at(0.9));
+        let (typical, late) = (at(0.5), at(LATE));
         let added = 1.0 / rate + (late - typical).max(0.0) + refresh_period + HOLD_SAFETY;
         Hold { added, lag: added + refresh_period, typical }
     }
@@ -563,7 +570,13 @@ mod tests {
         // The refresh's moment trails by the typical arrival, then the hold.
         assert!((at_30.behind(at_30.added) - (at_30.typical + at_30.added)).abs() < 1e-9);
         // With nothing measured yet, a game frame and a refresh.
-        assert!((Hold::for_lock(30.0, &[], refresh).added - (1.0 / 30.0 + refresh + 0.0005)).abs() < 1e-9);
+        assert!((Hold::for_lock(30.0, &[], refresh).added - (1.0 / 30.0 + refresh + HOLD_SAFETY)).abs() < 1e-9);
+        // A 30 fps game in a 50 fps capture: new frames land 0, 6.7 and 13.3 ms after their
+        // moments in turn, plus jitter. The latest must still be on time.
+        let pattern: Vec<f64> = (0..30).map(|i| 0.017 + [0.0, 0.0067, 0.0133][i % 3] + 0.0002 * (i % 5) as f64).collect();
+        let hold = Hold::for_lock(30.0, &pattern, refresh);
+        let latest = pattern.iter().copied().fold(0.0, f64::max);
+        assert!(hold.added - 1.0 / 30.0 - refresh >= latest - hold.typical, "{hold:?}");
     }
 
     #[test]

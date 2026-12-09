@@ -304,6 +304,8 @@ struct Generator<'s> {
     counted_since: Instant,
     shown_fps: Option<f64>,
     reported: bool,
+    /// A refresh reached B's moment with no new frame waiting.
+    starved: bool,
 }
 
 /// Runs Frame generation until it turns Off or the slot closes.
@@ -362,6 +364,7 @@ impl<'s> Generator<'s> {
             counted_since: Instant::now(),
             shown_fps: None,
             reported: false,
+            starved: false,
         }
     }
 
@@ -371,8 +374,16 @@ impl<'s> Generator<'s> {
         if rules::nothing_to_add(rate, self.refresh.hz) {
             return State::NothingToAdd { game: rate };
         }
-        let refresh = self.refresh.period();
-        let hold = *self.hold.get_or_insert_with(|| Hold::for_lock(rate, self.lags.make_contiguous(), refresh));
+        // The hold is set once the lags have been measured on the locked clock for a second: the
+        // ones from before the lock follow a different clock (at 1080p50 they once left the
+        // margin 5 ms short, and every third game frame came in late).
+        if self.hold.is_none() {
+            if (self.lags.len() as f64) < rate * rules::SETTLE {
+                return State::Finding;
+            }
+            self.hold = Some(Hold::for_lock(rate, self.lags.make_contiguous(), self.refresh.period()));
+        }
+        let hold = self.hold.expect("set above");
         State::Generating { game: rate, shown: self.shown_fps.unwrap_or(self.refresh.hz), added: hold.lag }
     }
 
@@ -399,6 +410,7 @@ impl<'s> Generator<'s> {
         }
         self.field_history = false;
         self.flow_valid = false;
+        self.starved = false;
     }
 
     /// Judges one capture: new or a Repeated frame, and what it does to the cadence. Returns the
@@ -438,8 +450,10 @@ impl<'s> Generator<'s> {
         }
         let capture = frame.stamps.capture;
         if let Some(rate) = self.cadence.capture(capture, new) {
-            // A new lock: its hold is set now and stays until the next one.
-            self.hold = Some(Hold::for_lock(rate, self.lags.make_contiguous(), self.refresh.period()));
+            // A new lock: its hold is set from the lags measured from now on, and stays until the
+            // next one.
+            self.lags.clear();
+            self.hold = None;
             crate::log::info("video", format!("Frame generation locked to {rate:.2} fps"));
         }
         if !(new || self.cadence.every_capture()) {
@@ -537,14 +551,22 @@ impl<'s> Generator<'s> {
             self.spare = self.waiting.pop_front().map(|w| w.planes);
             lock(&shared.stats).dropped(1);
         }
-        if self.b.is_none_or(|b| moment >= b.moment)
-            && let Some(next) = self.waiting.pop_front()
-        {
-            // Came in after its own pair should have started: shown late, a Hiccup.
-            if self.b.is_some() && moment > next.real.moment - self.clock.interval(self.cadence.rate()) + self.refresh.period() {
-                lock(&shared.stats).late_frame();
+        if self.b.is_none_or(|b| moment >= b.moment) {
+            match self.waiting.pop_front() {
+                Some(next) => {
+                    // Its pair should have started on an earlier refresh and it wasn't there yet:
+                    // shown late, a Hiccup. Not after a still stretch, when no new frame was due.
+                    // (Comparing moments instead counted frames that were on time whenever the
+                    // game's clock put two frames a little under a game frame apart.)
+                    let interval = self.clock.interval(self.cadence.rate());
+                    if self.starved && self.b.is_some_and(|b| next.real.moment - b.moment < 1.5 * interval) {
+                        lock(&shared.stats).late_frame();
+                    }
+                    self.starved = false;
+                    self.take_in(r, next)?;
+                }
+                None => self.starved = self.b.is_some(),
             }
-            self.take_in(r, next)?;
         }
 
         let phase = match (self.a, self.b) {
