@@ -6,7 +6,10 @@
 //! keeps it hostable in its own window too (Windows draws it in a separate transparent window).
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{InputEvent, InputState, NumberInput, NumberInputEvent, StepAction};
+use gpui_kit::component::input::InputState;
+// Frame generation's Target box: not on macOS until the Mac port (#265).
+#[cfg(not(target_os = "macos"))]
+use gpui_kit::component::input::{InputEvent, NumberInput, NumberInputEvent, StepAction};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -244,6 +247,7 @@ pub mod hints {
     #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION: &str =
         "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
+    #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION_TARGET: &str = "Pictures a second. Your refresh fills your screen; a lower number, such as 60, makes fewer in-between frames.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
@@ -441,11 +445,13 @@ impl SettingsDrawer {
         // Typing takes effect on Enter or on leaving the box, so "120" doesn't pass through 1 and
         // 12 fps on the way; the +/- buttons and the arrow keys take effect at once.
         let target_input = cx.new(|cx| InputState::new(window, cx).default_value(model.frame_generation_target.unwrap_or(DEFAULT_TARGET).to_string()));
+        #[cfg(not(target_os = "macos"))]
         subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 this.commit_frame_generation_target(0, window, cx);
             }
         }));
+        #[cfg(not(target_os = "macos"))]
         subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &NumberInputEvent, window, cx| {
             let NumberInputEvent::Step(action) = event;
             this.commit_frame_generation_target(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
