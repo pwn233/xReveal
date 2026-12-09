@@ -27,7 +27,7 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, DXGI_PRESENT};
 use windows::Win32::System::Threading::{GetCurrentProcessId, WaitForSingleObjectEx};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F8, VK_F9};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7, VK_F8, VK_F9};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 use windows::core::{Interface, PCSTR, Result, s};
 
@@ -94,6 +94,15 @@ pub(super) fn run(mut r: Renderer, slot: &FrameSlot<Frame>, shared: Arc<VideoSha
             mode = mode.next();
             fg.reset();
             report.reset();
+        }
+        if keys.pressed(VK_F7.0) {
+            // Target frame rate: fill the refresh, or 60 / 90 / 120.
+            fg.target = match fg.target {
+                None => Some(60.0),
+                Some(t) if t < 61.0 => Some(90.0),
+                Some(t) if t < 91.0 => Some(120.0),
+                _ => None,
+            };
         }
         if keys.pressed(VK_F9.0) {
             fg.show_vectors = !fg.show_vectors;
@@ -341,6 +350,9 @@ struct FrameGen {
     /// NV12 path: the earlier frames' upload planes, newest first (A, then N-2 when scoring).
     hist: VecDeque<super::Planes>,
     force_rgb: bool,
+    /// Shown frame rate: `None` fills the refresh; else new pictures only on that rate's grid
+    /// (F7, or `XREVEAL_FRAMEGEN_TARGET`).
+    target: Option<f64>,
     /// Live guards (bitmask, see `interpolate`): `XREVEAL_FRAMEGEN_GUARDS`, default all (15).
     guards: u32,
     /// Cadence: capture times of every frame and of new ones (last 6 s), the locked content rate,
@@ -544,6 +556,7 @@ impl FrameGen {
                 },
                 hist: VecDeque::new(),
                 guards: std::env::var("XREVEAL_FRAMEGEN_GUARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(15),
+                target: std::env::var("XREVEAL_FRAMEGEN_TARGET").ok().and_then(|v| v.parse().ok()),
                 force_rgb: std::env::var_os("XREVEAL_FRAMEGEN_RGB").is_some_and(|v| v == "1"),
                 all_times: VecDeque::new(),
                 new_times: VecDeque::new(),
@@ -675,7 +688,11 @@ impl FrameGen {
                 });
             }
             if let Some(b) = self.b {
-                let moment = now - self.hold.unwrap_or(0.0);
+                let mut moment = now - self.hold.unwrap_or(0.0);
+                if let Some(target) = self.target {
+                    // Hold each picture until the next step of the target's grid.
+                    moment = (moment * target).floor() / target;
+                }
                 if let Some(a) = self.a {
                     // After a still stretch A is old; the picture stood still until about one
                     // content interval before B.
@@ -1250,8 +1267,9 @@ impl Report {
             format!("Off · {real:.1} → {shown:.0} fps")
         } else {
             format!(
-                "{} · {real:.1} → {shown:.0} fps ({:.0} repeats/s left out, content locked at {}) · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
+                "{} · {real:.1} → {} fps ({:.0} repeats/s left out, content locked at {}) · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
                 mode.name(),
+                fg.target.map_or(format!("{shown:.0}"), |t| format!("{t:.0} (target, F7)")),
                 self.repeats as f64 / elapsed,
                 fg.locked.map_or("–".into(), |l| format!("{l:.0}")),
                 if fg.show_vectors { " · vectors" } else { "" }
