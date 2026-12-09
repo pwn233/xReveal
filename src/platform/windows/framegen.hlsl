@@ -94,33 +94,33 @@ static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow
 
 // The picture at phase t between rgb_a and rgb_b at source UV `src`. `field` holds A → B motion
 // in UV; `fscale` maps source UV onto it (1 for the per-pixel field).
-float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors, bool raw = false) {
+// `guards`: 1 match confidence, 2 still pixels (HUD), 4 cut and fade, 8 occlusion (warps disagree).
+float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors, uint guards = 15) {
     float3 a0 = fetch_a(src, size);
     float3 b0 = fetch_b(src, size);
     float3 nearest = t < 0.5 ? a0 : b0;
     if (t <= 0.0) return a0;
     if (t >= 1.0) return b0;
-    if (g.z > CUT) return nearest;
+    if (g.z > CUT && ((guards & 4) || mode == 1)) return nearest;
     float3 blend = lerp(a0, b0, t);
     if (mode == 1 || !flow_ok) {
         return g.z > MOTION ? nearest : blend;
     }
     float4 f = field.SampleLevel(bilinear, src * fscale, 0);
     float2 v = f.xy;
-    float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
-    conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
+    float conf = (guards & 1) ? 1.0 - saturate((f.z - 0.02) / 0.06) : 1.0;
+    if (guards & 4) conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
     // A pixel that didn't change (HUD, text over a moving world): no warp.
-    float still = 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03);
-    float w = raw ? 1.0 : conf * (1.0 - still);
+    float still = (guards & 2) ? 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03) : 0.0;
+    float w = conf * (1.0 - still);
     float2 vpx = v * size;
     float3 o = blend;
     // Most of a picture doesn't move: fetch the warped samples only where they count.
     [branch] if (w > 0.002 && dot(vpx, vpx) > 0.01) {
         float3 a = fetch_a(src - t * v, size);
         float3 b = fetch_b(src + (1.0 - t) * v, size);
-        if (raw) return lerp(a, b, t);
         // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
-        float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
+        float disagree = (guards & 8) ? saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08) : 0.0;
         float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
         o = lerp(blend, warped, w);
     }
@@ -161,7 +161,7 @@ float2 source_uv(float2 uv) {
 
 float4 ps_gen(VertexOut i) : SV_Target {
     float4 g = global_stats.Load(int3(0, 0, 0)); // mean A, mean B, mean |A - B|
-    float3 o = interpolate(flow, 1.0, source_uv(i.uv), gen.x, gen.zw, int(gen.y + 0.5), gen2.y > 0.5, g, gen2.x > 0.5);
+    float3 o = interpolate(flow, 1.0, source_uv(i.uv), gen.x, gen.zw, int(gen.y + 0.5), gen2.y > 0.5, g, gen2.x > 0.5, uint(gen2.z + 0.5));
     return float4(o, 1.0);
 }
 
@@ -438,14 +438,14 @@ void cs_select(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV
 }
 
 // Score: N-2 (rgb_a) and N (rgb_b) interpolated at t = 0.5, against the real N-1, on every other
-// pixel in each direction, for 5 variants: repeat, Blend, Flow v1 (block field, no history),
-// Flow v2, Flow v2 with every guard off. Sums: [0..5) |error| x 1000, [5..10) pixels more than
-// 20/255 off, [10..15) |error| x 1000 on moving pixels only (|N-2 - N| > 10/255), [15] moving
-// samples, [16] samples.
-groupshared uint gs_acc[17];
+// pixel in each direction, for 8 variants: repeat, Blend, Flow (all guards), Flow with no guards,
+// then Flow without one guard each: confidence, still pixels, cut and fade, occlusion. Sums:
+// [0..8) |error| x 1000, [8..16) pixels more than 20/255 off, [16..24) |error| x 1000 on moving
+// pixels only (|N-2 - N| > 10/255), [24] moving samples, [25] samples.
+groupshared uint gs_acc[26];
 [numthreads(8, 8, 1)]
 void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
-    if (gi < 17) gs_acc[gi] = 0;
+    if (gi < 26) gs_acc[gi] = 0;
     GroupMemoryBarrierWithGroupSync();
     float2 size = cs_size.zw;
     int2 p = int2(id.xy) * 2;
@@ -453,28 +453,26 @@ void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         float2 src = (float2(p) + 0.5) / size;
         float real = luma(fetch_mid(p, size));
         float4 g = global_stats.Load(int3(0, 0, 0));
-        uint ow, oh;
-        flow_old.GetDimensions(ow, oh);
-        float2 old_scale = cs_more.xy / 8.0 / float2(ow, oh);
         float3 ra = fetch_a(src, size), rb = fetch_b(src, size);
         bool moving = abs(luma(ra) - luma(rb)) > 0.04;
-        float e[5];
+        float e[8];
         e[0] = abs(luma(ra) - real);
         e[1] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 1, false, g, false)) - real);
-        e[2] = abs(luma(interpolate(flow_old, old_scale, src, 0.5, size, 2, true, g, false)) - real);
-        e[3] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, g, false)) - real);
-        e[4] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, float4(0.5, 0.5, 0.0, 0.0), false, true)) - real);
-        [unroll] for (int k = 0; k < 5; k++) {
+        const uint masks[6] = { 15, 0, 14, 13, 11, 7 };
+        [unroll] for (int v = 0; v < 6; v++) {
+            e[2 + v] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, g, false, masks[v])) - real);
+        }
+        [unroll] for (int k = 0; k < 8; k++) {
             uint q = uint(e[k] * 1000.0 + 0.5);
             InterlockedAdd(gs_acc[k], q);
-            InterlockedAdd(gs_acc[5 + k], e[k] > 0.08 ? 1u : 0u);
-            if (moving) InterlockedAdd(gs_acc[10 + k], q);
+            InterlockedAdd(gs_acc[8 + k], e[k] > 0.08 ? 1u : 0u);
+            if (moving) InterlockedAdd(gs_acc[16 + k], q);
         }
-        if (moving) InterlockedAdd(gs_acc[15], 1u);
-        InterlockedAdd(gs_acc[16], 1u);
+        if (moving) InterlockedAdd(gs_acc[24], 1u);
+        InterlockedAdd(gs_acc[25], 1u);
     }
     GroupMemoryBarrierWithGroupSync();
-    if (gi < 17) {
+    if (gi < 26) {
         uint ignored;
         score_out.InterlockedAdd(gi * 4, gs_acc[gi], ignored);
     }

@@ -42,8 +42,8 @@ use crate::video::{VideoShared, lock};
 const SHADER: &str = include_str!("framegen.hlsl");
 const LEVELS: usize = 4;
 /// Score counters: see `cs_score`.
-const SCORE: usize = 17;
-const VARIANTS: [&str; 5] = ["repeat", "blend", "flow1", "flow2", "flow2raw"];
+const SCORE: usize = 26;
+const VARIANTS: [&str; 8] = ["repeat", "blend", "flow", "noguards", "noconf", "nostill", "nocutfade", "noocclusion"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -341,6 +341,8 @@ struct FrameGen {
     /// NV12 path: the earlier frames' upload planes, newest first (A, then N-2 when scoring).
     hist: VecDeque<super::Planes>,
     force_rgb: bool,
+    /// Live guards (bitmask, see `interpolate`): `XREVEAL_FRAMEGEN_GUARDS`, default all (15).
+    guards: u32,
     /// Cadence: capture times of every frame and of new ones (last 6 s), the locked content rate,
     /// and a lower rate waiting to be confirmed (rate, since).
     all_times: VecDeque<f64>,
@@ -541,6 +543,7 @@ impl FrameGen {
                     shader.expect("created")
                 },
                 hist: VecDeque::new(),
+                guards: std::env::var("XREVEAL_FRAMEGEN_GUARDS").ok().and_then(|v| v.parse().ok()).unwrap_or(15),
                 force_rgb: std::env::var_os("XREVEAL_FRAMEGEN_RGB").is_some_and(|v| v == "1"),
                 all_times: VecDeque::new(),
                 new_times: VecDeque::new(),
@@ -1091,7 +1094,7 @@ impl FrameGen {
         let mode_code = if mode == Mode::Flow { 2.0 } else { 1.0 };
         let gen_params: [[f32; 4]; 2] = [
             [if self.a.is_some() { phase as f32 } else { 1.0 }, mode_code, info.width as f32, info.height as f32],
-            [self.show_vectors as u8 as f32, self.flow_valid as u8 as f32, 0.0, 0.0],
+            [self.show_vectors as u8 as f32, self.flow_valid as u8 as f32, self.guards as f32, 0.0],
         ];
         write(ctx, &self.params, &plan.params)?;
         write(ctx, &self.gen_cb, &gen_params)?;
@@ -1185,17 +1188,17 @@ struct Report {
 
 /// Per variant: mean error in 8-bit levels, % of pixels more than 20/255 off, mean error on moving
 /// pixels; and the moving share (%).
-fn score_text(d: &[u64; SCORE]) -> Option<([f64; 5], [f64; 5], [f64; 5], f64)> {
-    let n = d[16] as f64;
+fn score_text(d: &[u64; SCORE]) -> Option<([f64; 8], [f64; 8], [f64; 8], f64)> {
+    let n = d[25] as f64;
     if n == 0.0 {
         return None;
     }
-    let m = (d[15] as f64).max(1.0);
+    let m = (d[24] as f64).max(1.0);
     Some((
         std::array::from_fn(|k| d[k] as f64 * 0.255 / n),
-        std::array::from_fn(|k| d[5 + k] as f64 * 100.0 / n),
-        std::array::from_fn(|k| d[10 + k] as f64 * 0.255 / m),
-        d[15] as f64 * 100.0 / n,
+        std::array::from_fn(|k| d[8 + k] as f64 * 100.0 / n),
+        std::array::from_fn(|k| d[16 + k] as f64 * 0.255 / m),
+        d[24] as f64 * 100.0 / n,
     ))
 }
 
@@ -1209,7 +1212,7 @@ impl Report {
             let new = !std::path::Path::new(&path).exists();
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
             if new {
-                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50,score_samples,moving_pct,err_repeat,err_blend,err_flow1,err_flow2,err_flow2raw,bad_repeat,bad_blend,bad_flow1,bad_flow2,bad_flow2raw,mov_repeat,mov_blend,mov_flow1,mov_flow2,mov_flow2raw");
+                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50,score_samples,moving_pct,{}", ["err", "bad", "mov"].iter().flat_map(|m| VARIANTS.iter().map(move |v| format!("{m}_{v}"))).collect::<Vec<_>>().join(","));
             }
             Some(file)
         });
@@ -1257,7 +1260,7 @@ impl Report {
         let mut row = row;
         if let Some((err, _, moving, _)) = score_text(&self.score) {
             row += " · held-out error, all / moving pixels (8-bit levels):";
-            for k in 0..5 {
+            for k in 0..VARIANTS.len() {
                 row += &format!(" {} {:.2}/{:.1}", VARIANTS[k], err[k], moving[k]);
             }
         }
@@ -1268,12 +1271,12 @@ impl Report {
         let score_csv = match scored {
             Some((err, bad, moving, share)) => format!(
                 "{},{share:.2},{},{},{}",
-                delta[16],
+                delta[25],
                 err.map(|x| format!("{x:.3}")).join(","),
                 bad.map(|x| format!("{x:.2}")).join(","),
                 moving.map(|x| format!("{x:.3}")).join(",")
             ),
-            None => format!("0,0{}", ",".repeat(15)),
+            None => format!("0,0{}", ",".repeat(24)),
         };
         if let Some(log) = self.log.as_mut() {
             let _ = writeln!(
