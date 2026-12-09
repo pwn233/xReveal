@@ -127,6 +127,25 @@ impl FrameStats {
         self.samples.push_back((stamps, present));
     }
 
+    /// Records a frame Frame generation held (#265): on screen at `present`, when its own moment
+    /// was. Its lateness was judged when it was taken in ([`late_frame`](Self::late_frame)), not
+    /// from its arrival: every held frame shows well after it arrived.
+    pub fn presented_held(&mut self, stamps: Stamps, present: f64, estimated: bool) {
+        if present <= 0.0 {
+            return;
+        }
+        self.estimated = estimated;
+        if self.samples.len() == WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back((stamps, present));
+    }
+
+    /// A frame Frame generation took in after its moment was due: shown late, a Hiccup.
+    pub fn late_frame(&mut self) {
+        self.late += 1;
+    }
+
     pub fn dropped(&mut self, frames: u64) {
         self.dropped += frames;
     }
@@ -163,21 +182,46 @@ fn percentile(values: &mut [f64], p: f64) -> Option<f64> {
     Some(values[index])
 }
 
+/// Why [`run_video_loop_until`] returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The slot was closed.
+    Closed,
+    /// `stop` said so.
+    Stopped,
+}
+
 /// The video thread's loop: takes frames from `slot`, passes them straight to `draw` when there is
 /// no delay, otherwise holds them in a [`PictureDelay`] and draws each when it is due. `draw` is
 /// responsible for reporting present times to the stats. Returns when the slot is closed.
-pub fn run_video_loop<T: Timed>(
+// macOS's video thread; Windows' uses `run_video_loop_until`, to leave it for Frame generation.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+pub fn run_video_loop<T: Timed>(slot: &FrameSlot<T>, delay: &Mutex<DelaySettings>, stats: &Mutex<FrameStats>, now: impl Fn() -> f64, draw: impl FnMut(T)) {
+    run_video_loop_until(slot, delay, stats, now, draw, || false);
+}
+
+/// [`run_video_loop`], also returning once `stop` says so (asked after each frame, and at least
+/// every 250 ms while frames are held): Windows leaves it when Frame generation turns on (#265).
+pub fn run_video_loop_until<T: Timed>(
     slot: &FrameSlot<T>,
     delay: &Mutex<DelaySettings>,
     stats: &Mutex<FrameStats>,
     now: impl Fn() -> f64,
     mut draw: impl FnMut(T),
-) {
+    stop: impl Fn() -> bool,
+) -> Ended {
     let mut held = PictureDelay::default();
     // How long to wait for a frame when nothing is held: long, but not forever, so a change of
     // delay settings is noticed even if the Source stops.
     const IDLE: Duration = Duration::from_millis(250);
     loop {
+        if stop() {
+            // What's held still shows: nothing is lost on the way out.
+            if let Some(newest) = held.drain().last() {
+                draw(newest);
+            }
+            return Ended::Stopped;
+        }
         let interval = lock(stats).frame_interval().unwrap_or(1.0 / 60.0);
         let delay_s = lock(delay).seconds(interval);
 
@@ -188,7 +232,7 @@ pub fn run_video_loop<T: Timed>(
             }
             match slot.take() {
                 Some(frame) => draw(frame),
-                None => return,
+                None => return Ended::Closed,
             }
             continue;
         }
@@ -197,7 +241,7 @@ pub fn run_video_loop<T: Timed>(
         match slot.take_timeout(wait) {
             Taken::Frame(frame) => held.push(frame),
             Taken::TimedOut => {}
-            Taken::Closed => return,
+            Taken::Closed => return Ended::Closed,
         }
         let (due, skipped) = held.take_due(now(), delay_s);
         if skipped > 0 {
@@ -310,6 +354,41 @@ mod tests {
         });
         producer.join().unwrap();
         assert!(drawn.load(Ordering::SeqCst) >= 4);
+    }
+
+    #[test]
+    fn the_loop_stops_when_asked_and_on_close() {
+        let slot = Arc::new(FrameSlot::new());
+        let delay = Mutex::new(DelaySettings::default());
+        let stats = Mutex::new(FrameStats::default());
+        let drawn = Arc::new(AtomicU64::new(0));
+        slot.put(F(1.0));
+        let d = drawn.clone();
+        let ended = run_video_loop_until(&slot, &delay, &stats, clock(), move |_| {
+            d.fetch_add(1, Ordering::SeqCst);
+        }, {
+            let drawn = drawn.clone();
+            move || drawn.load(Ordering::SeqCst) >= 1
+        });
+        assert_eq!(ended, Ended::Stopped, "stopped after the first frame");
+        assert_eq!(drawn.load(Ordering::SeqCst), 1);
+        slot.close();
+        assert_eq!(run_video_loop_until(&slot, &delay, &stats, clock(), |_: F| {}, || false), Ended::Closed);
+    }
+
+    #[test]
+    fn held_frames_are_timed_without_the_arrival_check() {
+        let mut s = FrameStats::default();
+        for i in 0..60 {
+            let capture = i as f64 / 30.0;
+            // Shown 50 ms after arrival: late by the arrival rule, but held on purpose.
+            s.presented_held(Stamps { capture, arrival: capture + 0.005 }, capture + 0.055, false);
+        }
+        s.late_frame();
+        let summary = s.summary(0);
+        assert_eq!(summary.late, 1, "only the frame taken in after its moment");
+        assert!((summary.capture_to_screen.unwrap().0 - 55.0).abs() < 1e-6, "the lag counts the hold");
+        assert!((summary.fps.unwrap() - 30.0).abs() < 0.01, "only the game's own frames count");
     }
 
     #[test]

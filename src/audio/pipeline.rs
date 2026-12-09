@@ -124,6 +124,8 @@ struct Shared {
     volume_bits: AtomicU32,
     muted: AtomicBool,
     offset_ms: AtomicI32,
+    /// Frame generation's sound delay (#265), on top of a positive offset.
+    frame_generation_ms: AtomicU32,
     /// The ring ran dry while sound was still arriving: a dropout of our own making.
     underruns: AtomicU64,
     /// Frames of resampled sound played (not silence).
@@ -156,6 +158,10 @@ pub struct Mix {
     pub volume: f32,
     pub muted: bool,
     pub offset_ms: i32,
+    /// While Frame generation holds the picture, the sound waits this much more (docs/spec/v1.md
+    /// §2.7, §3.3): what it adds beyond Buffering. The A/V sync offset still means the person's own
+    /// correction.
+    pub frame_generation_ms: u32,
 }
 
 /// Sound playing from one input to one output; stops when dropped.
@@ -199,6 +205,7 @@ impl AudioPipeline {
         shared.volume_bits.store(mix.volume.to_bits(), Ordering::Relaxed);
         shared.muted.store(mix.muted, Ordering::Relaxed);
         shared.offset_ms.store(mix.offset_ms, Ordering::Relaxed);
+        shared.frame_generation_ms.store(mix.frame_generation_ms, Ordering::Relaxed);
         let started = Instant::now();
 
         let (writer, reader) = ring((in_rate as f64 * RING_SECONDS) as usize * 2);
@@ -253,6 +260,7 @@ impl AudioPipeline {
         self.shared.volume_bits.store(mix.volume.to_bits(), Ordering::Relaxed);
         self.shared.muted.store(mix.muted, Ordering::Relaxed);
         self.shared.offset_ms.store(mix.offset_ms, Ordering::Relaxed);
+        self.shared.frame_generation_ms.store(mix.frame_generation_ms, Ordering::Relaxed);
     }
 
     /// The loudest sample per channel (0 to 1) since the last call, for the level meter.
@@ -384,8 +392,11 @@ impl Player {
         let latency = stamp.playback.saturating_duration_since(stamp.callback);
         self.shared.output_latency_us.store(latency.as_micros() as u64, Ordering::Relaxed);
 
+        // A raised target fills the ring slowly (the pacer plays up to 1% slower), so a new hold
+        // glides in without a gap or a click.
         let offset = self.shared.offset_ms.load(Ordering::Relaxed).max(0) as f64;
-        self.pacer.set_target_ms(self.cushion_ms + offset);
+        let frame_generation = self.shared.frame_generation_ms.load(Ordering::Relaxed) as f64;
+        self.pacer.set_target_ms(self.cushion_ms + offset + frame_generation);
         data.fill(0.0);
         match self.pacer.step(self.reader.len() / 2, dt) {
             Step::Silence => return,
@@ -468,7 +479,7 @@ mod tests {
     fn live_sound_flows_without_dropouts() {
         use super::{AudioPipeline, Mix, inputs};
         let input = inputs().into_iter().next().expect("an input device");
-        let pipeline = AudioPipeline::start(&input.id, None, None, Mix { volume: 1.0, muted: true, offset_ms: 0 }).expect("starts");
+        let pipeline = AudioPipeline::start(&input.id, None, None, Mix { volume: 1.0, muted: true, offset_ms: 0, frame_generation_ms: 0 }).expect("starts");
         std::thread::sleep(std::time::Duration::from_secs(3));
         assert!(!pipeline.failed(), "streams still running: {:?}", pipeline.error());
         assert!(pipeline.output_latency_ms().is_some(), "output delay measured");

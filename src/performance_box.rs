@@ -148,6 +148,8 @@ pub struct Reading {
     pub strip: [Count; CELLS],
     /// Launch (or the Camera access grant) → the first picture.
     pub to_picture: Option<(&'static str, Duration)>,
+    /// While Frame generation is On and locked (#265): the Game frame rate and the shown rate.
+    pub frame_generation: Option<(f64, f64)>,
 }
 
 /// How a piece of text is coloured.
@@ -229,7 +231,11 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
     };
     let health = Health::of(reading.hiccups);
     let some = reading.hiccups.total() > 0;
-    let fps = summary.fps.map_or_else(dash, whole);
+    // While Frame generation generates: Game frame rate → shown (30 → 180).
+    let fps = match reading.frame_generation {
+        Some((game, shown)) => format!("{} → {}", whole(game), whole(shown)),
+        None => summary.fps.map_or_else(dash, whole),
+    };
     let picture = reading.picture.as_ref();
     // `1080p60 · USB2 Video`.
     let picture_line = || picture.map_or_else(dash, |p| format!("{}{} · {}", size(p.format), whole(p.format.fps), p.device));
@@ -283,7 +289,10 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
                 meters.push(Meter::Lag { fill: (lag.0 / three_frames).clamp(0.0, 1.0) as f32, value: format!("{} ms", whole(lag.0)) });
             }
             if shows.fps {
-                let fill = summary.fps.map_or(0.0, |f| (f / rate).clamp(0.0, 1.0)) as f32;
+                let fill = match reading.frame_generation {
+                    Some(_) => 1.0,
+                    None => summary.fps.map_or(0.0, |f| (f / rate).clamp(0.0, 1.0)) as f32,
+                };
                 meters.push(Meter::Frames { fill, value: format!("{fps} fps") });
             }
             if shows.frames {
@@ -555,6 +564,7 @@ mod tests {
             hiccups: Count::default(),
             strip: [Count::default(); CELLS],
             to_picture: crate::video::time_to_picture(Some(Duration::from_millis(480)), None),
+            frame_generation: None,
         }
     }
 
@@ -709,6 +719,29 @@ mod tests {
                 assert_eq!(view(&reading, styled(style)), View::Waiting { dot: style == BoxStyle::Verdict }, "{style:?}");
             }
         }
+    }
+
+    #[test]
+    fn frame_generation_reads_game_frame_rate_to_shown() {
+        // A 30 fps game at 1080p50 shown at 180: the lag already counts the hold (the pipeline
+        // times each real frame to when its own moment is on screen), and only new frames count.
+        let on = Reading {
+            summary: Some(Summary { capture_to_screen: Some((52.3, 61.0)), fps: Some(29.97), ..smooth().summary.unwrap() }),
+            picture: Some(Picture { device: "USB2 Video".into(), format: VideoFormat { width: 1920, height: 1080, fps: 50.0 } }),
+            frame_generation: Some((30.0, 179.6)),
+            ..smooth()
+        };
+        let View::OneLine { segments, .. } = view(&on, StatsBox::default()) else { panic!() };
+        assert_eq!(one_line_text(&segments), "52 ms lag · 30 → 180 fps · no hiccups · 1080p50");
+        let View::Verdict { quiet, .. } = view(&on, styled(BoxStyle::Verdict)) else { panic!() };
+        assert_eq!(quiet.as_deref(), Some("30 → 180 fps · 1080p · USB2 Video"));
+        let View::Meters(meters) = view(&on, styled(BoxStyle::Meters)) else { panic!() };
+        assert_eq!(meters[1], Meter::Frames { fill: 1.0, value: "30 → 180 fps".into() }, "the screen's refresh is filled");
+        let View::Table { rows, .. } = view(&on, styled(BoxStyle::Table)) else { panic!() };
+        assert_eq!(rows[2].value, "30 → 180 fps");
+        // Off, or On before the lock: the frame rate counts captured frames as before.
+        let View::OneLine { segments, .. } = view(&smooth(), StatsBox::default()) else { panic!() };
+        assert_eq!(segments[1].value, "60");
     }
 
     #[test]

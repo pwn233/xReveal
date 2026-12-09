@@ -345,6 +345,17 @@ impl VideoPipeline {
     }
 
     /// Timing for the Stats overlay.
+    /// Frame generation on or off (#265): the video thread follows within a refresh or a frame.
+    pub fn set_frame_generation(&self, on: bool) {
+        lock(&self.shared.framegen).on = on;
+    }
+
+    /// What Frame generation is doing (Off while it's off).
+    pub fn frame_generation(&self) -> crate::video::framegen::State {
+        let shared = *lock(&self.shared.framegen);
+        if shared.on { shared.state } else { crate::video::framegen::State::Off }
+    }
+
     pub fn stats(&self) -> Summary {
         lock(&self.shared.stats).summary(self.slot.replaced_total())
     }

@@ -207,6 +207,12 @@ impl SettingsDrawer {
                     } }));
                     s += 1;
                 }
+                // Hidden on macOS until the Mac port (#265).
+                #[cfg(not(target_os = "macos"))]
+                {
+                    rows.push(row("Frame generation", s, Nav::Choice { len: 2, at: (!self.model.frame_generation) as usize, pick: |this, i, _, cx| this.set_frame_generation(i == 0, cx) }));
+                    s += 1;
+                }
                 let stats = self.model.stats;
                 // Off, then the four corners, as on the little screen.
                 let at = if stats.shown { 1 + Corner::ALL.iter().position(|c| *c == stats.corner).unwrap_or(0) } else { 0 };

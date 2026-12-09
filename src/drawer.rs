@@ -108,6 +108,9 @@ pub struct DrawerModel {
     pub swipe: bool,
     /// **Stay awake** is on (#256).
     pub stay_awake: bool,
+    /// **Frame generation** is on (#265), and what it's doing, for its hint's second line.
+    pub frame_generation: bool,
+    pub frame_generation_state: crate::video::framegen::State,
     /// **Check for updates** is on (#145).
     pub check_updates: bool,
     /// A newer release to offer, and its notes (#145).
@@ -142,6 +145,8 @@ pub enum DrawerEvent {
     Swipe(bool),
     /// **Stay awake** turned on or off (#256).
     StayAwake(bool),
+    /// **Frame generation** turned on or off (#265).
+    FrameGeneration(bool),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -214,6 +219,8 @@ pub mod hints {
     pub const FILL_MODE: &str = "How the console's 16:9 picture fits that shape";
     pub const STRENGTH: &str = "0% looks just like Stretch. Higher keeps the centre more natural and stretches the edges more.";
     pub const CUSTOM_RATIO: &str = "Width ÷ height of your own shape, like 2.39 for a cinema ratio";
+    pub const FRAME_GENERATION: &str =
+        "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
     pub const CHECK_UPDATES: &str = "Once a day, xReveal asks GitHub whether there's a newer version. Nothing else is sent.";
@@ -721,6 +728,9 @@ impl SettingsDrawer {
             let label = format!("{:.0}%", p.smart_stretch_strength * 100.0);
             out.push(slider_setting("Smart stretch strength", hints::STRENGTH, &self.sliders.strength, label));
         }
+        // Not on macOS yet: the Mac port follows once it's measured on the M3 (#265).
+        #[cfg(not(target_os = "macos"))]
+        out.push(self.frame_generation_setting(cx));
         out.push(self.stats_settings(cx));
         let stay_awake = chips(
             "stay-awake",
@@ -731,6 +741,28 @@ impl SettingsDrawer {
         // Last on the tab, after the Performance box: it doesn't shape the picture (#256).
         out.push(setting("Stay awake", hints::STAY_AWAKE, stay_awake));
         out
+    }
+
+    /// Frame generation, On / Off, with a second hint line that follows what it's doing (§2.3).
+    #[cfg(not(target_os = "macos"))]
+    fn frame_generation_setting(&self, cx: &mut Context<Self>) -> AnyElement {
+        let on_off = chips(
+            "frame-generation",
+            &["On", "Off"],
+            if self.model.frame_generation { 0 } else { 1 },
+            cx.listener(|this, i: &usize, _, cx| this.set_frame_generation(*i == 0, cx)),
+        );
+        let line = if self.model.frame_generation { crate::video::framegen::hint_line(self.model.frame_generation_state) } else { None };
+        setting_lines("Frame generation", hints::FRAME_GENERATION, on_off, None, line)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_frame_generation(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on != self.model.frame_generation {
+            self.model.frame_generation = on;
+            cx.emit(DrawerEvent::FrameGeneration(on));
+            cx.notify();
+        }
     }
 
     fn set_stay_awake(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -1090,6 +1122,7 @@ impl SettingsDrawer {
                     && self.model.window_mode == WindowMode::default()
                     && self.model.stats == StatsBox::default()
                     && !self.model.stay_awake
+                    && !self.model.frame_generation
                     && !self.custom_ratio
             }
             Tab::Colour => p.colour_range == d.colour_range && p.colour_space == d.colour_space && p.adjustments == d.adjustments,
@@ -1139,6 +1172,10 @@ impl SettingsDrawer {
                 if model.stay_awake {
                     model.stay_awake = false;
                     events.push(DrawerEvent::StayAwake(false));
+                }
+                if model.frame_generation {
+                    model.frame_generation = false;
+                    events.push(DrawerEvent::FrameGeneration(false));
                 }
             }
             Tab::Colour => {
@@ -1295,6 +1332,11 @@ fn setting(title: &'static str, hint_text: &'static str, control: impl IntoEleme
 
 /// A setting with `badge` after its title (a locked setting's warning, #146).
 fn setting_with(title: &'static str, hint_text: &'static str, control: impl IntoElement, badge: Option<AnyElement>) -> AnyElement {
+    setting_lines(title, hint_text, control, badge, None)
+}
+
+/// A setting whose hint has a second, live `line` under its fixed sentence.
+fn setting_lines(title: &'static str, hint_text: &'static str, control: impl IntoElement, badge: Option<AnyElement>, line: Option<String>) -> AnyElement {
     let pal = theme::palette();
     let focused = nav::focused(title);
     div()
@@ -1316,6 +1358,7 @@ fn setting_with(title: &'static str, hint_text: &'static str, control: impl Into
         .child(div().flex().items_center().gap(px(6.)).child(div().text_sm().font_weight(FontWeight::MEDIUM).child(title)).children(badge))
         .child(control)
         .child(hint(hint_text))
+        .children(line.map(|line| div().w_full().text_xs().line_height(px(16.)).text_color(pal.secondary).child(line)))
         .into_any_element()
 }
 
