@@ -35,7 +35,9 @@ use crate::video::timing::{PictureDelay, Stamps};
 use crate::video::{VideoShared, lock};
 
 const SHADER: &str = include_str!("framegen.hlsl");
-const LEVELS: usize = 4;
+/// The pyramid's levels. Five, so the coarsest search (±8 texels at 1/32 size, ±256 px of the
+/// source) covers a fast camera spin; with four it locked onto a repeating pattern instead (#265).
+const LEVELS: usize = 5;
 /// No capture for this long is No signal, or the card going: the last real frame stays.
 const QUIET: f64 = 0.25;
 /// How many new frames' lags the hold is set from (about 2.5 s at 30).
@@ -1036,6 +1038,40 @@ mod gpu_tests {
         let flow_torn = torn(&flow, &real_middle, &plain);
         // 24 with the old per-pixel choices and still test, 1 now.
         assert!(flow_torn < 8, "{flow_torn} torn pixels");
+    }
+
+    /// NV12 planes: a flat wall, a textured floor below it, and a thin textured post (8 px wide)
+    /// with its left edge at `x`: a fast pan moves the post further than its own width.
+    fn post(x: u32) -> (Vec<u8>, Vec<u8>) {
+        let hash = |a: u32, b: u32| ((a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)) % 160) as u8 + 48;
+        let mut y = vec![0u8; (W * H) as usize];
+        for row in 0..H {
+            for col in 0..W {
+                let on_post = (x..x + 8).contains(&col) && row < 104;
+                y[(row * W + col) as usize] = if on_post { 220 - (row % 7) as u8 * 10 } else if row >= 104 { hash(col / 3, row / 3) } else { 90 };
+            }
+        }
+        (y, vec![128u8; (W * H / 2) as usize])
+    }
+
+    #[test]
+    fn a_thin_post_panning_across_a_flat_wall_isnt_dropped() {
+        // #265: where the post is halfway, the flat wall is flat in A and in B alike, and it was
+        // judged still and left unwarped: the post vanished from the in-between frame.
+        let (device, context, shaders, pass, info, plan, sized) = setup();
+        let (a, b, middle) = (planes(&device, &context, &post(100)), planes(&device, &context, &post(124)), planes(&device, &context, &post(112)));
+        let out = target(&device);
+        pass.encode(&context, &out.view, &middle, &plan).unwrap();
+        let real_middle = read(&device, &context, &out);
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 0, &a, info, None).unwrap();
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 1, &b, info, Some((0, false))).unwrap();
+        blend(&shaders, &pass, &context, &out.view, &plan, &a, &b, &sized, 0.5, true).unwrap();
+        let flow = read(&device, &context, &out);
+        // The post's middle position, on the wall, away from its edges.
+        let missing = (20..90usize).flat_map(|row| (113..119usize).map(move |col| row * W as usize + col)).filter(|i| (flow[*i] - real_middle[*i]).abs() > 48.0).count();
+        // All 420 went with the old still test, and 204 with a 5x5 median of the blocks, which
+        // outvotes a post narrower than a block; 120 now. The rest cross-fade on this tiny picture.
+        assert!(missing < 200, "{missing} of 420 post pixels missing halfway");
     }
 
     #[test]
