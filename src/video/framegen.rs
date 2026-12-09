@@ -248,28 +248,28 @@ impl GameClock {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hold {
     /// What Frame generation adds to the lag, compared with it Off: one game frame plus a margin
-    /// for new frames that come in later than usual.
+    /// for new frames that come in later than usual, and the refresh a new frame waits for before
+    /// it's taken in.
     pub added: f64,
     /// How far behind a new frame's moment it typically comes in: what Off has too.
     pub typical: f64,
 }
 
 impl Hold {
-    /// The hold for a lock at `rate`, from `lags` (each recent new frame's arrival minus its
-    /// moment).
-    pub fn for_lock(rate: f64, lags: &[f64]) -> Hold {
+    /// The hold for a lock at `rate` on a screen refreshing every `refresh_period`, from `lags`
+    /// (each recent new frame's arrival minus its moment).
+    pub fn for_lock(rate: f64, lags: &[f64], refresh_period: f64) -> Hold {
         let mut lags: Vec<f64> = lags.iter().copied().filter(|l| l.is_finite()).collect();
         lags.sort_by(f64::total_cmp);
         let at = |p: f64| if lags.is_empty() { 0.0 } else { lags[((lags.len() - 1) as f64 * p).round() as usize] };
         let (typical, late) = (at(0.5), at(0.9));
-        Hold { added: 1.0 / rate + (late - typical).max(0.0) + HOLD_SAFETY, typical }
+        Hold { added: 1.0 / rate + (late - typical).max(0.0) + refresh_period + HOLD_SAFETY, typical }
     }
 
     /// How far each refresh's moment trails the host clock, given what the picture-delay stage
-    /// holds (see [`stage`]) and the refresh period: the typical arrival, the wait for the next
-    /// refresh, then the hold.
-    pub fn behind(&self, picture: f64, refresh_period: f64) -> f64 {
-        self.typical + refresh_period + picture
+    /// holds (see [`stage`]): the typical arrival, then the hold.
+    pub fn behind(&self, picture: f64) -> f64 {
+        self.typical + picture
     }
 }
 
@@ -537,19 +537,20 @@ mod tests {
     fn the_hold_is_one_game_frame_plus_a_margin() {
         // New frames come in 4–12 ms after their moment; the margin covers the late ones.
         let lags: Vec<f64> = (0..60).map(|i| 0.004 + 0.008 * (i % 10) as f64 / 9.0).collect();
-        let at_30 = Hold::for_lock(30.0, &lags);
-        let at_50 = Hold::for_lock(50.0, &lags);
+        let refresh = 1.0 / 180.0;
+        let at_30 = Hold::for_lock(30.0, &lags, refresh);
+        let at_50 = Hold::for_lock(50.0, &lags, refresh);
         assert!((at_30.added - at_50.added - (1.0 / 30.0 - 1.0 / 50.0)).abs() < 1e-9, "the same margin, a longer frame");
-        let margin = at_50.added - 0.02;
+        let margin = at_50.added - 0.02 - refresh;
         assert!(margin > 0.003 && margin < 0.006, "the spread of late frames plus a little: {margin}");
         assert!((at_30.typical - 0.008).abs() < 0.001);
-        // About +26 ms at 50 fps content and +40 ms at 30 (§3.3, §4).
-        assert!((at_50.added * 1000.0 - 24.5).abs() < 2.0, "{}", at_50.added);
-        assert!((at_30.added * 1000.0 - 37.8).abs() < 2.0, "{}", at_30.added);
-        // The refresh's moment trails by the typical arrival, a refresh, then the hold.
-        assert!((at_30.behind(at_30.added, 1.0 / 180.0) - (at_30.typical + 1.0 / 180.0 + at_30.added)).abs() < 1e-9);
-        // With nothing measured yet, just a game frame.
-        assert!((Hold::for_lock(30.0, &[]).added - (1.0 / 30.0 + 0.0005)).abs() < 1e-9);
+        // About +26 ms at 50 fps content and +45 ms at 30 on the 180 Hz screen (§3.3, §4).
+        assert!((at_50.added * 1000.0 - 26.0).abs() < 3.0, "{}", at_50.added);
+        assert!((at_30.added * 1000.0 - 42.0).abs() < 3.0, "{}", at_30.added);
+        // The refresh's moment trails by the typical arrival, then the hold.
+        assert!((at_30.behind(at_30.added) - (at_30.typical + at_30.added)).abs() < 1e-9);
+        // With nothing measured yet, a game frame and a refresh.
+        assert!((Hold::for_lock(30.0, &[], refresh).added - (1.0 / 30.0 + refresh + 0.0005)).abs() < 1e-9);
     }
 
     #[test]

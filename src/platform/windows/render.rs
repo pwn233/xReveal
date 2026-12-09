@@ -3,7 +3,7 @@
 //! of latency, presenting on arrival with vsync (docs/spec/v1.md §3.3, §3.4; ADR 0001).
 
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
@@ -25,6 +25,10 @@ use crate::video::timing::{self, Stamps};
 use crate::video::{VideoShared, lock};
 use crate::video::slot::FrameSlot;
 
+// Frame generation's render path (docs/spec/v1.md §3.3, §3.4; ADR 0003).
+#[path = "framegen.rs"]
+mod framegen;
+
 const SHADER: &str = include_str!("video.hlsl");
 const SWAP_CHAIN_FLAGS: DXGI_SWAP_CHAIN_FLAG = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
 
@@ -45,14 +49,75 @@ pub fn run(surface: Surface, slot: &FrameSlot<Frame>, shared: Arc<VideoShared>) 
     crate::video::mark_first_present();
 
     let mut reported = false;
-    timing::run_video_loop(slot, &shared.delay, &shared.stats, super::media::host_seconds, |frame| {
-        if let Err(error) = renderer.draw(Some(&frame))
-            && !reported
-        {
-            eprintln!("video: {error}");
-            reported = true;
+    // Frame generation's shaders: compiled on a thread of their own the first time it turns on
+    // (it takes seconds), made once, and kept (they're not textures). Until they're ready, frames
+    // show as with it Off, which is what it does before the cadence locks anyway.
+    let bytecode: Arc<OnceLock<std::result::Result<framegen::Bytecode, String>>> = Arc::default();
+    let mut compiling = false;
+    let mut shaders: Option<framegen::Shaders> = None;
+    let mut failed = false;
+    let wanted = |shared: &VideoShared| lock(&shared.framegen).on;
+    loop {
+        let setting = wanted(&shared);
+        let on = setting && !failed;
+        if on && !compiling {
+            compiling = true;
+            let bytecode = bytecode.clone();
+            let _ = std::thread::Builder::new().name("xreveal-framegen-compile".into()).spawn(move || {
+                let _ = bytecode.set(framegen::compile_all().map_err(|error| error.to_string()));
+            });
         }
-    });
+        if on && shaders.is_none() {
+            match bytecode.get() {
+                Some(Ok(compiled)) => match framegen::Shaders::new(&renderer.device, compiled) {
+                    Ok(made) => shaders = Some(made),
+                    Err(error) => {
+                        crate::log::error("video", format!("Frame generation's shaders: {error}"));
+                        failed = true;
+                    }
+                },
+                Some(Err(error)) => {
+                    crate::log::error("video", format!("Frame generation's shaders: {error}"));
+                    failed = true;
+                }
+                None => {}
+            }
+        }
+        let Some(ready) = shaders.as_ref().filter(|_| on && !failed) else {
+            lock(&shared.framegen).state = if on { crate::video::framegen::State::Finding } else { crate::video::framegen::State::Off };
+            // Off (or the shaders not ready yet): today's path exactly, until that changes.
+            let ready = shaders.is_some();
+            let stop = || wanted(&shared) != setting || (on && (ready || bytecode.get().is_some()));
+            let ended = timing::run_video_loop_until(
+                slot,
+                &shared.delay,
+                &shared.stats,
+                super::media::host_seconds,
+                |frame| {
+                    if let Err(error) = renderer.draw(Some(&frame))
+                        && !reported
+                    {
+                        eprintln!("video: {error}");
+                        reported = true;
+                    }
+                },
+                stop,
+            );
+            if ended == timing::Ended::Closed {
+                return;
+            }
+            continue;
+        };
+        match framegen::run(&mut renderer, slot, &shared, ready) {
+            Ok(framegen::Ended::Closed) => return,
+            Ok(framegen::Ended::Off) => {}
+            Err(error) => {
+                crate::log::error("video", format!("Frame generation stopped: {error}"));
+                failed = true;
+            }
+        }
+        lock(&shared.framegen).state = crate::video::framegen::State::Off;
+    }
 }
 
 fn layout(format: PixelFormat) -> Layout {
@@ -266,18 +331,25 @@ impl Renderer {
         }
     }
 
-    /// Draws `frame` (or just black) and presents it at the next refresh.
-    fn draw(&mut self, frame: Option<&Frame>) -> Result<()> {
-        unsafe {
-            WaitForSingleObjectEx(self.frame_latency, 1000, true);
-            self.follow_window_size()?;
-            if self.target.is_none() {
+    /// The swap chain's back buffer as a render target, made again after a resize.
+    fn target(&mut self) -> Result<ID3D11RenderTargetView> {
+        if self.target.is_none() {
+            unsafe {
                 let back_buffer: ID3D11Texture2D = self.swap_chain.GetBuffer(0)?;
                 let mut target = None;
                 self.device.CreateRenderTargetView(&back_buffer, None, Some(&mut target))?;
                 self.target = target;
             }
-            let target = self.target.clone().expect("created above");
+        }
+        Ok(self.target.clone().expect("created above"))
+    }
+
+    /// Draws `frame` (or just black) and presents it at the next refresh.
+    fn draw(&mut self, frame: Option<&Frame>) -> Result<()> {
+        unsafe {
+            WaitForSingleObjectEx(self.frame_latency, 1000, true);
+            self.follow_window_size()?;
+            let target = self.target()?;
             match frame {
                 Some(frame) => {
                     let (width, height) = self.upload(frame)?;
@@ -355,8 +427,17 @@ impl Renderer {
     /// MJPEG frames are decoded first (only the newest frame ever reaches here). Returns the
     /// picture size actually uploaded.
     fn upload(&mut self, frame: &Frame) -> Result<(u32, u32)> {
+        let mut planes = self.planes.take();
+        let size = self.upload_to(&mut planes, frame);
+        self.planes = planes;
+        size
+    }
+
+    /// [`upload`](Self::upload), into `planes` (Frame generation keeps a set per new game frame
+    /// waiting for its turn).
+    fn upload_to(&mut self, planes: &mut Option<Planes>, frame: &Frame) -> Result<(u32, u32)> {
         let f = frame.format;
-        let (device, planes, mjpeg) = (&self.device, &mut self.planes, &mut self.mjpeg);
+        let (device, mjpeg) = (&self.device, &mut self.mjpeg);
         let context = &self.context;
         // A few luma samples, to notice a picture that stays one flat colour (#108).
         let observe = |samples: Vec<u8>| lock(&self.shared.flat).observe(&samples, std::time::Instant::now());
@@ -477,13 +558,18 @@ fn create_device_of(driver: D3D_DRIVER_TYPE) -> Result<(ID3D11Device, ID3D11Devi
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    compile_source(SHADER, s!("video.hlsl"), entry, target)
+}
+
+/// Compiles `entry` of the HLSL `source` (named `name` in errors) for `target`.
+fn compile_source(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     unsafe {
         let mut blob = None;
         let mut errors = None;
         let result = D3DCompile(
-            SHADER.as_ptr() as *const _,
-            SHADER.len(),
-            s!("video.hlsl"),
+            source.as_ptr() as *const _,
+            source.len(),
+            name,
             None,
             None,
             entry,
