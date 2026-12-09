@@ -6,6 +6,8 @@
 //!
 //! Every time is in seconds on the host clock, like `video::timing`.
 
+#![cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
+
 use std::collections::VecDeque;
 
 /// The rates a game can lock to, lowest first. A rate equal to the capture rate always fits, so it

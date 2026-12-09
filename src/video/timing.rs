@@ -130,6 +130,7 @@ impl FrameStats {
     /// Records a frame Frame generation held (#265): on screen at `present`, when its own moment
     /// was. Its lateness was judged when it was taken in ([`late_frame`](Self::late_frame)), not
     /// from its arrival: every held frame shows well after it arrived.
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub fn presented_held(&mut self, stamps: Stamps, present: f64, estimated: bool) {
         if present <= 0.0 {
             return;
@@ -142,6 +143,7 @@ impl FrameStats {
     }
 
     /// A frame Frame generation took in after its moment was due: shown late, a Hiccup.
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub fn late_frame(&mut self) {
         self.late += 1;
     }

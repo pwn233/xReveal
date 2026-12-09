@@ -110,6 +110,7 @@ pub struct DrawerModel {
     pub stay_awake: bool,
     /// **Frame generation** is on (#265), and what it's doing, for its hint's second line.
     pub frame_generation: bool,
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub frame_generation_state: crate::video::framegen::State,
     /// **Check for updates** is on (#145).
     pub check_updates: bool,
@@ -219,6 +220,7 @@ pub mod hints {
     pub const FILL_MODE: &str = "How the console's 16:9 picture fits that shape";
     pub const STRENGTH: &str = "0% looks just like Stretch. Higher keeps the centre more natural and stretches the edges more.";
     pub const CUSTOM_RATIO: &str = "Width ÷ height of your own shape, like 2.39 for a cinema ratio";
+    #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION: &str =
         "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
