@@ -38,6 +38,8 @@ pub struct Palette {
     /// The accent as a quiet fill behind selected chips, and its border.
     pub accent_fill: Hsla,
     pub accent_line: Hsla,
+    /// All is well: the performance box's Smooth.
+    pub good: Hsla,
     /// Warnings such as "+17 ms input lag".
     pub warn: Hsla,
     pub danger: Hsla,
@@ -118,6 +120,7 @@ pub fn palette_for(look: &Look, system_dark: bool) -> Palette {
             accent,
             accent_fill: with_alpha(accent, 0.14),
             accent_line: with_alpha(accent, 0.4),
+            good: hex(0x7bd88f),
             warn: hex(0xe2b65a),
             danger: hex(0xe5484d),
             on_danger: hex(0xffffff),
@@ -140,6 +143,7 @@ pub fn palette_for(look: &Look, system_dark: bool) -> Palette {
             accent,
             accent_fill: with_alpha(accent, 0.12),
             accent_line: with_alpha(accent, 0.45),
+            good: hex(0x23773b),
             warn: hex(0x8a5a00),
             danger: hex(0xc9302c),
             on_danger: hex(0xffffff),

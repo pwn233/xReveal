@@ -214,8 +214,8 @@ impl StatsBox {
         if self.opacity.is_finite() { self.opacity.clamp(Self::OPACITY.0, Self::OPACITY.1) } else { StatsBox::default().opacity }
     }
 
-    /// Switches item `index` (latency, fps, frames, format) on or off, except the last one on:
-    /// the box always shows something.
+    /// Switches item `index` (Lag, Frame rate, Hiccups, Picture) on or off, except the last one
+    /// on: the box always shows something.
     pub fn flip(self, index: usize) -> StatsBox {
         let mut next = self;
         let flag = match index {
@@ -235,12 +235,16 @@ impl StatsBox {
 pub struct StatsBox {
     pub shown: bool,
     pub corner: Corner,
-    /// Capture → screen and xReveal's share, p50 and p99.
+    /// How much the box says (#257). A file from before the styles reads as One line.
+    pub style: BoxStyle,
+    /// Lag: capture → screen and xReveal's part of it. (The keys keep their old names, so a
+    /// remembered setup keeps its choices.)
     pub latency: bool,
+    /// Frame rate.
     pub fps: bool,
-    /// Dropped and late frames.
+    /// Hiccups: frames skipped or shown late in the last minute.
     pub frames: bool,
-    /// The Video format and pixel format on screen.
+    /// Picture: what the card sends (size, frame rate and device).
     pub format: bool,
     /// How solid the box is over the picture, `OPACITY`'s range.
     pub opacity: f32,
@@ -248,7 +252,32 @@ pub struct StatsBox {
 
 impl Default for StatsBox {
     fn default() -> Self {
-        Self { shown: false, corner: Corner::TopLeft, latency: true, fps: true, frames: true, format: true, opacity: 0.9 }
+        Self { shown: false, corner: Corner::TopLeft, style: BoxStyle::OneLine, latency: true, fps: true, frames: true, format: true, opacity: 0.9 }
+    }
+}
+
+/// The performance box's four styles (docs/spec/v1.md §3.3), from the quietest to everything.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BoxStyle {
+    #[default]
+    OneLine,
+    Verdict,
+    Meters,
+    Table,
+}
+
+impl BoxStyle {
+    pub const ALL: [BoxStyle; 4] = [BoxStyle::OneLine, BoxStyle::Verdict, BoxStyle::Meters, BoxStyle::Table];
+
+    /// Its chip in Display › Performance box › Style.
+    pub fn label(self) -> &'static str {
+        match self {
+            BoxStyle::OneLine => "One line",
+            BoxStyle::Verdict => "Verdict",
+            BoxStyle::Meters => "Meters",
+            BoxStyle::Table => "Table",
+        }
     }
 }
 
@@ -698,6 +727,34 @@ mod tests {
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("stay-awake = true"), "{text}");
         assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
+    }
+
+    #[test]
+    fn the_box_style_is_one_line_unless_the_file_says_otherwise() {
+        assert_eq!(StatsBox::default().style, BoxStyle::OneLine, "One line by default (#257)");
+        let dir = TempDir::new("box-style");
+        // A file from before the styles: the box was on, in a corner, listing only the frame rate.
+        std::fs::write(dir.file(), "version = 1
+[stats]
+shown = true
+corner = \"top-right\"
+latency = false
+frames = false
+format = false
+").unwrap();
+        let Loaded::Setup(setup) = load(&dir.file()) else { panic!("should load") };
+        assert_eq!(setup.stats.style, BoxStyle::OneLine, "an upgrade reads as One line");
+        assert!(setup.stats.shown && setup.stats.fps && !setup.stats.latency, "and keeps what it showed");
+        for style in BoxStyle::ALL {
+            let chosen = Setup { stats: StatsBox { style, ..StatsBox::default() }, ..Setup::default() };
+            save(&dir.file(), &chosen).unwrap();
+            assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(chosen)), "{style:?} survives a restart");
+        }
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("style = \"table\""), "{text}");
+        let names: Vec<String> = BoxStyle::ALL.iter().map(|s| toml::Value::try_from(s).unwrap().as_str().unwrap().to_owned()).collect();
+        assert_eq!(names, ["one-line", "verdict", "meters", "table"]);
+        assert_eq!(BoxStyle::ALL.map(BoxStyle::label), ["One line", "Verdict", "Meters", "Table"]);
     }
 
     #[test]

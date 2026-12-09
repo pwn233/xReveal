@@ -8,7 +8,7 @@ use gpui_kit::*;
 
 use super::{DrawerEvent, SettingsDrawer, Tab, TargetRatio, preset_label};
 use crate::permission::{Access, Privacy};
-use crate::setup::{Accent, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
+use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
 use crate::source;
 use crate::video::picture::{Choice, ColourRange, ColourSpace, FillMode, PictureSettings};
 use crate::video::timing::DelaySettings;
@@ -218,6 +218,10 @@ impl SettingsDrawer {
                     this.set_stats(stats, cx);
                 } }));
                 if stats.shown {
+                    let at = BoxStyle::ALL.iter().position(|b| *b == stats.style).unwrap_or(0);
+                    rows.push(row("Style", s, Nav::Choice { len: BoxStyle::ALL.len(), at, pick: |this, i, _, cx| {
+                        this.set_stats(StatsBox { style: BoxStyle::ALL[i], ..this.model.stats }, cx);
+                    } }));
                     rows.push(row("Shows", s, Nav::Switches { len: 4, flip: |this, i, cx| this.set_stats(this.model.stats.flip(i), cx) }));
                     rows.push(row("Box opacity", s, Nav::Slider {
                         value: stats.opacity() * 100.0,

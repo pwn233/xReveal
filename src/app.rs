@@ -8,6 +8,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::drawer::{self, DrawerEvent, DrawerModel, SettingsDrawer, Tab};
+use crate::performance_box;
 use crate::permission::{self, Access, Privacy};
 use crate::screens::{Actions, Screen};
 use crate::source::VideoFormat;
@@ -161,6 +162,8 @@ pub struct XReveal {
     tip: Option<Task<()>>,
     /// Redraws the performance box while it is shown; dropping it stops the refresh.
     stats_refresh: Option<Task<()>>,
+    /// The last minute's skipped and late frames, for the performance box (#257).
+    hiccups: performance_box::Hiccups,
     /// What shows where the picture goes (docs/spec/v1.md §2.8), checked twice a second.
     screen: Screen,
     /// The remembered Source starts once camera access is given.
@@ -295,6 +298,7 @@ impl XReveal {
             shown_side: store.setup.drawer_side,
             tip: None,
             stats_refresh: None,
+            hiccups: performance_box::Hiccups::default(),
             screen: Screen::Starting,
             pending_launch: !camera_ready && remembered_input,
             access_seen: (permission::access(Privacy::Camera), permission::access(Privacy::Microphone)),
@@ -1242,7 +1246,7 @@ impl XReveal {
             blank_hint: self.blank_hint.clone().filter(|_| self.tip.is_none()),
             echo: self.screen.shows_picture() && self.sound.echo_muted(&self.store.setup),
             microphone_off: self.overlays_in_own_window && self.screen.shows_picture() && permission::access(Privacy::Microphone) == Access::Denied,
-            stats: stats.shown.then(|| (stats, stats_rows(self.stats(), &self.status, crate::video::time_to_picture(crate::video::FIRST_PRESENT.get().copied(), crate::video::ACCESS_GRANTED.get().copied()), stats))),
+            stats: stats.shown.then(|| (stats, performance_box::view(&self.performance_reading(), stats))),
             slide: self.slide,
             drawer_open: self.drawer_open,
             side: self.shown_side,
@@ -1543,7 +1547,7 @@ struct Overlays {
     /// own window (Windows, #176), since that window can't take the link's click; the main window
     /// shows it, with the link, otherwise.
     microphone_off: bool,
-    stats: Option<(StatsBox, Vec<(&'static str, String)>)>,
+    stats: Option<(StatsBox, performance_box::View)>,
     slide: drawer::Slide,
     drawer_open: bool,
     side: DrawerSide,
@@ -1597,7 +1601,7 @@ impl Overlays {
         }
         let bar_column = |bars: Vec<AnyElement>| div().flex().flex_col().items_center().gap_2().children(bars);
         let mut bars = Some(bars).filter(|b| !b.is_empty());
-        if let Some((stats, rows)) = self.stats.clone() {
+        if let Some((stats, view)) = self.stats.clone() {
             if self.slide.moving() {
                 window.request_animation_frame();
             }
@@ -1613,19 +1617,9 @@ impl Overlays {
                 .bg(Hsla { a: stats.opacity(), ..pal.panel })
                 .border_1()
                 .border_color(pal.line)
-                .font_family(theme::mono_family())
                 .text_xs()
                 .line_height(px(18.))
-                .flex()
-                .flex_col()
-                .children(rows.iter().map(|(label, value)| {
-                    div()
-                        .flex()
-                        .justify_between()
-                        .gap_4()
-                        .child(div().text_color(pal.muted).child(*label))
-                        .child(div().text_color(pal.text).child(value.clone()))
-                }));
+                .child(performance_box::render(&view, pal));
             if corner.is_top() {
                 // In a top corner the box and the bars share the top row, with an invisible copy of
                 // the box on the other side: the bars stay centred in the window and never run
@@ -2018,7 +2012,8 @@ impl XReveal {
         self.refresh_drawer(window, cx);
     }
 
-    /// Remembers the performance box's settings and redraws it four times a second while shown.
+    /// Remembers the performance box's settings and redraws it four times a second while shown,
+    /// noting the skipped and late frames each time for its last minute of Hiccups.
     fn apply_stats(&mut self, stats: StatsBox, cx: &mut Context<Self>) {
         self.store.update(|s| s.stats = stats);
         match (stats.shown, self.stats_refresh.is_some()) {
@@ -2026,7 +2021,13 @@ impl XReveal {
                 self.stats_refresh = Some(cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor().timer(Duration::from_millis(250)).await;
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        let tick = |this: &mut Self, cx: &mut Context<Self>| {
+                            if let Some(summary) = this.stats() {
+                                this.hiccups.observe(Instant::now(), performance_box::Count { skipped: summary.dropped, late: summary.late });
+                            }
+                            cx.notify();
+                        };
+                        if this.update(cx, tick).is_err() {
                             break;
                         }
                     }
@@ -2054,32 +2055,23 @@ impl XReveal {
     }
 }
 
-/// The performance box's rows (label, value), with only what `shows` asks for.
-pub fn stats_rows(summary: Option<Summary>, description: &str, to_picture: Option<(&'static str, Duration)>, shows: StatsBox) -> Vec<(&'static str, String)> {
-    let mut rows = Vec::new();
-    let summary = summary.unwrap_or_default();
-    let approx = if summary.present_time_estimated { "≈" } else { "" };
-    let ms = |pair: Option<(f64, f64)>| match pair {
-        Some((p50, p99)) => format!("{approx}{p50:.1} ms · p99 {p99:.1}"),
-        None => "–".into(),
-    };
-    if shows.latency {
-        rows.push(("capture → screen", ms(summary.capture_to_screen)));
-        rows.push(("xReveal's share", ms(summary.arrival_to_screen)));
-        if let Some((label, took)) = to_picture {
-            rows.push((label, format!("{} ms", took.as_millis())));
+impl XReveal {
+    /// What the performance box reads from right now: the timings while the picture shows, the
+    /// picture the card sends, the last minute's Hiccups and how long the first picture took.
+    fn performance_reading(&self) -> performance_box::Reading {
+        let now = Instant::now();
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        let picture = self.video.as_ref().and_then(|v| v.current()).map(|(identity, format)| performance_box::Picture { device: identity.name.clone(), format: *format });
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let picture = None;
+        performance_box::Reading {
+            summary: self.stats().filter(|_| self.screen.shows_picture()),
+            picture,
+            hiccups: self.hiccups.last_minute(now),
+            strip: self.hiccups.strip(now),
+            to_picture: crate::video::time_to_picture(crate::video::FIRST_PRESENT.get().copied(), crate::video::ACCESS_GRANTED.get().copied()),
         }
     }
-    if shows.fps {
-        rows.push(("fps", summary.fps.map_or("–".into(), |fps| format!("{fps:.1}"))));
-    }
-    if shows.frames {
-        rows.push(("dropped · late", format!("{} · {}", summary.dropped, summary.late)));
-    }
-    if shows.format {
-        rows.push(("format", description.to_owned()));
-    }
-    rows
 }
 
 /// How far from the window's side the performance box sits: clear of the drawer when it is open
@@ -2447,8 +2439,8 @@ fn hold_while<T>(slot: &mut Option<T>, want: bool, hold: impl FnOnce() -> Option
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{DrawerSide, Duration, FullscreenSwitch, Summary, content_origin, drawer_area, hold_while, near_drawer_edge, saved_placement, screen_labels, stats_inset, stats_rows};
-    use crate::setup::{Corner, StatsBox};
+    use super::{DrawerSide, FullscreenSwitch, content_origin, drawer_area, hold_while, near_drawer_edge, saved_placement, screen_labels, stats_inset};
+    use crate::setup::Corner;
 
     /// Counts how many are held: taken in `new`, given back on `Drop`, like the OS holders.
     struct Holder(std::rc::Rc<std::cell::Cell<i32>>);
@@ -2513,39 +2505,6 @@ mod tests {
         assert_eq!(screen_labels(&same_model), ["Mi monitor · 3440 × 1440", "Mi Monitor · 2560 × 1440"]);
         let twins = [screen("LG", 2560, 1440), screen("LG", 2560, 1440), screen("Mi monitor", 3440, 1440)];
         assert_eq!(screen_labels(&twins), ["LG · 2560 × 1440 (1)", "LG · 2560 × 1440 (2)", "Mi monitor"]);
-    }
-
-    fn value<'a>(rows: &'a [(&str, String)], label: &str) -> &'a str {
-        rows.iter().find(|(l, _)| *l == label).map(|(_, v)| v.as_str()).unwrap_or_else(|| panic!("no {label} row"))
-    }
-
-    #[test]
-    fn stats_rows_show_timings_or_dashes() {
-        let all = StatsBox::default();
-        let empty = stats_rows(None, "No input found.", None, all);
-        assert_eq!(value(&empty, "capture → screen"), "–");
-        assert_eq!(value(&empty, "fps"), "–");
-        assert_eq!(value(&empty, "dropped · late"), "0 · 0");
-        assert_eq!(empty.len(), 5);
-
-        let summary = Summary {
-            capture_to_screen: Some((12.34, 18.1)),
-            arrival_to_screen: Some((4.2, 6.0)),
-            fps: Some(59.94),
-            dropped: 3,
-            late: 1,
-            present_time_estimated: true,
-        };
-        let rows = stats_rows(Some(summary), "USB2 Video · 1280x720 @ 60 · 420v", crate::video::time_to_picture(Some(Duration::from_millis(480)), None), all);
-        assert_eq!(value(&rows, "capture → screen"), "≈12.3 ms · p99 18.1");
-        assert_eq!(value(&rows, "xReveal's share"), "≈4.2 ms · p99 6.0");
-        assert_eq!(value(&rows, "launch → picture"), "480 ms");
-        assert_eq!(value(&rows, "fps"), "59.9");
-        assert_eq!(value(&rows, "dropped · late"), "3 · 1");
-
-        let just_fps = StatsBox { latency: false, frames: false, format: false, ..all };
-        let rows = stats_rows(Some(summary), "", crate::video::time_to_picture(Some(Duration::from_millis(480)), None), just_fps);
-        assert_eq!(rows, vec![("fps", "59.9".to_string())]);
     }
 
     #[test]
