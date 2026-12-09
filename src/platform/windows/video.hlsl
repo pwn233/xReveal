@@ -189,9 +189,20 @@ float4 ps_blend(VertexOut i) : SV_Target {
     // from sky to shade moves the brightness too, but its residual drops at the right vectors).
     float unexplained = g.w >= 0.0 ? saturate((g.w / max(g.z, 1e-4) - 0.4) / 0.3) : 1.0;
     conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE) * unexplained;
-    // A pixel that didn't change (HUD, text over a moving world): no warp.
-    float still = 1.0 - saturate((abs(luma_of(a0) - luma_of(b0)) - 0.012) / 0.03);
-    float w = conf * (1.0 - still);
+    // A patch that didn't change (HUD, text over a moving world): no warp. Judged on the 3x3
+    // half-res patch around it, not the pixel alone: on a moving texture a single pixel's luma
+    // often matches by chance, and those islands of no warp tore the picture.
+    float still = 1.0 - saturate((f.w - 0.012) / 0.03);
+    // Where the field breaks (an object's edge moving against its background), the vectors
+    // around a pixel disagree and any one of them tears the edge: cross-fade there instead.
+    float2 step = 6.0 * 2.0 / sizes.xy;
+    float spread = 0.0;
+    [unroll] for (int n = 0; n < 4; n++) {
+        float2 o = n == 0 ? float2(step.x, 0) : n == 1 ? float2(-step.x, 0) : n == 2 ? float2(0, step.y) : float2(0, -step.y);
+        spread = max(spread, length((flow.SampleLevel(bilinear, src + o, 0).xy - v) * sizes.xy));
+    }
+    float consistent = 1.0 - saturate((spread - 4.0) / 12.0);
+    float w = conf * (1.0 - still) * consistent;
     float2 vpx = v * sizes.xy;
     float3 o = blend;
     [branch] if (w > 0.002 && dot(vpx, vpx) > 0.01) {

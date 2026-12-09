@@ -373,7 +373,7 @@ impl<'s> Generator<'s> {
         }
         let refresh = self.refresh.period();
         let hold = *self.hold.get_or_insert_with(|| Hold::for_lock(rate, self.lags.make_contiguous(), refresh));
-        State::Generating { game: rate, shown: self.shown_fps.unwrap_or(self.refresh.hz), added: hold.added }
+        State::Generating { game: rate, shown: self.shown_fps.unwrap_or(self.refresh.hz), added: hold.lag }
     }
 
     /// Back to Off: the last picture stays as it is; everything made here goes.
@@ -949,6 +949,48 @@ mod gpu_tests {
         // The HUD bar doesn't move.
         let hud: f32 = (2..10).map(|row| (flow[row * W as usize + 60] - real_middle[row * W as usize + 60]).abs()).sum();
         assert!(hud < 8.0, "{hud}");
+    }
+
+    /// NV12 planes: a fine, busy texture (leaves, gravel) panned by `pan`, behind a 64×64
+    /// textured patch whose left edge is at `x` (a character the camera follows while it turns).
+    fn busy(pan: i32, x: u32) -> (Vec<u8>, Vec<u8>) {
+        let hash = |a: u32, b: u32| ((a.wrapping_mul(73_856_093) ^ b.wrapping_mul(19_349_663)) % 160) as u8 + 48;
+        let mut y = vec![0u8; (W * H) as usize];
+        for row in 0..H {
+            for col in 0..W {
+                let u = (col as i32 - pan + 1000) as u32;
+                let inside = (x..x + 64).contains(&col) && (40..104).contains(&row);
+                let ground = (hash(u / 2, row / 2) as u32 + hash(u / 5 + 7, row / 5 + 3) as u32) / 2;
+                y[(row * W + col) as usize] = if inside { hash((col - x) / 3, row / 3) } else { ground as u8 };
+            }
+        }
+        (y, vec![128u8; (W * H / 2) as usize])
+    }
+
+    /// How many pixels are torn: more than 48 levels off both the true middle picture and a plain
+    /// cross-fade (the fallback where motion can't be trusted, soft rather than torn).
+    fn torn(picture: &[f32], truth: &[f32], plain: &[f32]) -> usize {
+        picture.iter().zip(truth).zip(plain).filter(|((p, t), c)| (*p - *t).abs() > 48.0 && (*p - *c).abs() > 48.0).count()
+    }
+
+    #[test]
+    fn a_busy_pan_behind_a_moving_patch_doesnt_tear() {
+        // #265: on a busy texture single pixels matched by chance and were left unwarped,
+        // and per-pixel vector choices broke the patch's edges into fragments.
+        let (device, context, shaders, pass, info, plan, sized) = setup();
+        let (a, b, middle) = (planes(&device, &context, &busy(0, 80)), planes(&device, &context, &busy(-6, 82)), planes(&device, &context, &busy(-3, 81)));
+        let out = target(&device);
+        pass.encode(&context, &out.view, &middle, &plan).unwrap();
+        let real_middle = read(&device, &context, &out);
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 0, &a, info, None).unwrap();
+        assert!(pre_pass(&shaders, &context, &pass.bilinear, &sized, 1, &b, info, Some((0, false))).unwrap());
+        blend(&shaders, &pass, &context, &out.view, &plan, &a, &b, &sized, 0.5, true).unwrap();
+        let flow = read(&device, &context, &out);
+        blend(&shaders, &pass, &context, &out.view, &plan, &a, &b, &sized, 0.5, false).unwrap();
+        let plain = read(&device, &context, &out);
+        let flow_torn = torn(&flow, &real_middle, &plain);
+        // 24 with the old per-pixel choices and still test, 1 now.
+        assert!(flow_torn < 8, "{flow_torn} torn pixels");
     }
 
     #[test]

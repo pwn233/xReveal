@@ -4,9 +4,8 @@
 // 1. A half-res luma pyramid (4 levels) straight from the frame's own upload planes.
 // 2. A block-matching motion field (8x8 blocks, coarse to fine, two-way: A at x - v/2 against B at
 //    x + v/2), with the last pair's field as a candidate.
-// 3. A 3x3 median of the finest field.
-// 4. Per half-res pixel, the best of the nearby block vectors, the smoothed vector and zero, so a
-//    moving edge doesn't drag its block's background along.
+// 3. A 5x5 median of the finest field.
+// 4. Per half-res pixel, the smoothed block vector, its match cost and the in-place change.
 // 5. Global stats for the guards: mean A, mean B, mean |A - B| on the coarsest level and the mean
 //    block residual at the best vectors.
 //
@@ -206,31 +205,32 @@ void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     }
 }
 
-// 3x3 median of the finest field (per component), from `parent`.
-float median9(float v[9]) {
-    [unroll] for (int i = 0; i < 5; i++) {
-        [unroll] for (int j = i + 1; j < 9; j++) {
+// 5x5 median of the finest field (per component), from `parent`: a wrong vector over a few
+// blocks is outvoted by its neighbours.
+float median25(float v[25]) {
+    [unroll] for (int i = 0; i < 13; i++) {
+        [unroll] for (int j = i + 1; j < 25; j++) {
             float lo = min(v[i], v[j]), hi = max(v[i], v[j]);
             v[i] = lo; v[j] = hi;
         }
     }
-    return v[4];
+    return v[12];
 }
 
 [numthreads(8, 8, 1)]
 void cs_median(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(cs_size.xy))) return;
     int2 m = int2(cs_size.xy) - 1;
-    float xs[9], ys[9], ss[9];
+    float xs[25], ys[25], ss[25];
     int k = 0;
-    [unroll] for (int j = -1; j <= 1; j++) {
-        [unroll] for (int i = -1; i <= 1; i++) {
+    [unroll] for (int j = -2; j <= 2; j++) {
+        [unroll] for (int i = -2; i <= 2; i++) {
             float4 f = parent.Load(int3(clamp(int2(id.xy) + int2(i, j), int2(0, 0), m), 0));
             xs[k] = f.x; ys[k] = f.y; ss[k] = f.z;
             k++;
         }
     }
-    out_flow[id.xy] = float4(median9(xs), median9(ys), median9(ss), 0.0);
+    out_flow[id.xy] = float4(median25(xs), median25(ys), median25(ss), 0.0);
 }
 
 // Mean |A(x - v/2) - B(x + v/2)| over the 3x3 texels around x (UV), at half res.
@@ -246,45 +246,18 @@ float pixel_cost(float2 x, float2 v, float2 texel) {
     return s / 9.0;
 }
 
-// Per half-res pixel: the best of the smoothed block vector, the 3x3 nearby block vectors and
-// zero. A group is one 8x8 block, so the 9 neighbour vectors and zero are the same for all its
-// threads: each one's shifted 10x10 patches of A and B are loaded once into group memory.
-groupshared float tile_a[10][10];
-groupshared float tile_b[10][10];
+// Per half-res pixel: the smoothed block vector, its match cost, and how much the 3x3 patch
+// around it changed in place (for the blend's still test). Choosing among nearby vectors per
+// pixel tore moving edges into fragments (#265): a smooth field keeps them whole, and where it
+// breaks at an object's edge the blend cross-fades instead.
 [numthreads(8, 8, 1)]
-void cs_select(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex) {
-    int2 pix = int2(gid.xy) * 8 + int2(gt.xy);
+void cs_select(uint3 id : SV_DispatchThreadID) {
+    int2 pix = int2(id.xy);
+    if (any(pix >= int2(cs_size.xy))) return;
     float2 texel = 1.0 / cs_size.xy;
     float2 x = (float2(pix) + 0.5) * texel;
     uint fw, fh;
     parent.GetDimensions(fw, fh);
-    float2 vb = parent.SampleLevel(bilinear, (float2(pix) + 0.5) / 8.0 / float2(fw, fh), 0).xy;
-    const float lambda = 0.001;
-    float s = pixel_cost(x, vb, texel);
-    float cost = s, sad = s;
-    float2 best = vb;
-    int2 bc = int2(gid.xy);
-    for (int c = 0; c < 10; c++) {
-        float2 v = c < 9 ? parent.Load(int3(clamp(bc + int2(c % 3 - 1, c / 3 - 1), int2(0, 0), int2(fw, fh) - 1), 0)).xy : float2(0.0, 0.0);
-        float2 h = 0.5 * v;
-        GroupMemoryBarrierWithGroupSync();
-        for (int i = int(gi); i < 100; i += 64) {
-            float2 u = (float2(bc * 8 + int2(i % 10, i / 10) - 1) + 0.5) * texel;
-            tile_a[i / 10][i % 10] = lum_a.SampleLevel(bilinear, u - h, 0);
-            tile_b[i / 10][i % 10] = lum_b.SampleLevel(bilinear, u + h, 0);
-        }
-        GroupMemoryBarrierWithGroupSync();
-        float e = 0.0;
-        [unroll] for (int j = 0; j < 3; j++) {
-            [unroll] for (int k = 0; k < 3; k++) {
-                e += abs(tile_a[gt.y + j][gt.x + k] - tile_b[gt.y + j][gt.x + k]);
-            }
-        }
-        e /= 9.0;
-        float total = c < 9 ? e + lambda * length((v - vb) / texel) : e * 0.95 + lambda * length(vb / texel);
-        if (total < cost) { cost = total; sad = e; best = v; }
-    }
-    if (all(pix < int2(cs_size.xy))) {
-        out_flow[pix] = float4(best, sad, 0.0);
-    }
+    float2 v = parent.SampleLevel(bilinear, (float2(pix) + 0.5) / 8.0 / float2(fw, fh), 0).xy;
+    out_flow[pix] = float4(v, pixel_cost(x, v, texel), pixel_cost(x, 0.0, texel));
 }

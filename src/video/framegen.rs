@@ -249,10 +249,15 @@ impl GameClock {
 /// How long Frame generation holds the picture, fixed per lock (§3.3).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hold {
-    /// What Frame generation adds to the lag, compared with it Off: one game frame plus a margin
-    /// for new frames that come in later than usual, and the refresh a new frame waits for before
-    /// it's taken in.
+    /// How long the picture is held: one game frame plus a margin for new frames that come in
+    /// later than usual, and the refresh a new frame waits for before it's taken in.
     pub added: f64,
+    /// What Frame generation adds to the lag, compared with it Off: the hold, plus the refresh
+    /// each generated frame waits after the moment it draws before it reaches the screen (Off
+    /// shows a frame on the next refresh after it arrives). The hint, the performance box and
+    /// the sound delay say this; measured on the Windows PC as 44.6 ms at 30 fps on 180 Hz,
+    /// against a hold of 39.7 ms (#265).
+    pub lag: f64,
     /// How far behind a new frame's moment it typically comes in: what Off has too.
     pub typical: f64,
 }
@@ -265,7 +270,8 @@ impl Hold {
         lags.sort_by(f64::total_cmp);
         let at = |p: f64| if lags.is_empty() { 0.0 } else { lags[((lags.len() - 1) as f64 * p).round() as usize] };
         let (typical, late) = (at(0.5), at(0.9));
-        Hold { added: 1.0 / rate + (late - typical).max(0.0) + refresh_period + HOLD_SAFETY, typical }
+        let added = 1.0 / rate + (late - typical).max(0.0) + refresh_period + HOLD_SAFETY;
+        Hold { added, lag: added + refresh_period, typical }
     }
 
     /// How far each refresh's moment trails the host clock, given what the picture-delay stage
@@ -546,9 +552,14 @@ mod tests {
         let margin = at_50.added - 0.02 - refresh;
         assert!(margin > 0.003 && margin < 0.006, "the spread of late frames plus a little: {margin}");
         assert!((at_30.typical - 0.008).abs() < 0.001);
-        // About +26 ms at 50 fps content and +45 ms at 30 on the 180 Hz screen (§3.3, §4).
-        assert!((at_50.added * 1000.0 - 26.0).abs() < 3.0, "{}", at_50.added);
-        assert!((at_30.added * 1000.0 - 42.0).abs() < 3.0, "{}", at_30.added);
+        // The lag it adds is the hold plus the refresh a generated frame waits to reach the screen.
+        assert!((at_30.lag - at_30.added - refresh).abs() < 1e-9);
+        // With the Reference card's steady arrivals: about +45 ms at 30 fps content on the 180 Hz
+        // screen (measured: +44.6) and about +32 ms at 50 (§3.3, §4).
+        let steady: Vec<f64> = (0..60).map(|i| 0.008 + 0.0003 * (i % 2) as f64).collect();
+        let (steady_30, steady_50) = (Hold::for_lock(30.0, &steady, refresh), Hold::for_lock(50.0, &steady, refresh));
+        assert!((steady_30.lag * 1000.0 - 45.0).abs() < 1.5, "{}", steady_30.lag);
+        assert!((steady_50.lag * 1000.0 - 32.0).abs() < 1.5, "{}", steady_50.lag);
         // The refresh's moment trails by the typical arrival, then the hold.
         assert!((at_30.behind(at_30.added) - (at_30.typical + at_30.added)).abs() < 1e-9);
         // With nothing measured yet, a game frame and a refresh.
