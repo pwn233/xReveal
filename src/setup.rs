@@ -65,6 +65,10 @@ pub struct Setup {
     /// Frame generation (#265, docs/spec/v1.md §3.3): in-between frames that fill the monitor's
     /// refresh. Off unless turned on.
     pub frame_generation: bool,
+    /// Frame generation's Target in fps: a rate to generate to instead of filling the refresh.
+    /// Missing means the refresh.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_generation_target: Option<u32>,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -91,6 +95,7 @@ impl Default for Setup {
             drawer_swipe: true,
             stay_awake: false,
             frame_generation: false,
+            frame_generation_target: None,
             updates: crate::update::Updates::default(),
         }
     }
@@ -748,6 +753,19 @@ mod tests {
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("frame-generation = true"), "{text}");
         assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
+    }
+
+    #[test]
+    fn frame_generation_fills_the_refresh_unless_a_target_is_saved() {
+        assert_eq!(Setup::default().frame_generation_target, None);
+        let text = toml::to_string(&Setup::default()).unwrap();
+        assert!(!text.contains("frame-generation-target"), "the refresh needs no key: {text}");
+        let dir = TempDir::new("frame-generation-target");
+        let sixty = Setup { frame_generation_target: Some(60), ..Setup::default() };
+        save(&dir.file(), &sixty).unwrap();
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("frame-generation-target = 60"), "{text}");
+        assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(sixty)));
     }
 
     #[test]

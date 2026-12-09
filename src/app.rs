@@ -791,7 +791,7 @@ impl XReveal {
     fn apply_frame_generation(&mut self) {
         #[cfg(target_os = "windows")]
         if let Some(video) = &self.video {
-            video.set_frame_generation(self.store.setup.frame_generation);
+            video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target);
         }
     }
 
@@ -806,6 +806,14 @@ impl XReveal {
         if changed && self.drawer_open {
             self.refresh_drawer(window, cx);
         }
+    }
+
+    fn frame_generation_refresh(&self) -> Option<f64> {
+        #[cfg(target_os = "windows")]
+        if let Some(video) = &self.video {
+            return video.frame_generation_refresh();
+        }
+        None
     }
 
     fn frame_generation_state(&self) -> crate::video::framegen::State {
@@ -1000,6 +1008,8 @@ impl XReveal {
             swipe: setup.drawer_swipe,
             stay_awake: setup.stay_awake,
             frame_generation: setup.frame_generation,
+            frame_generation_target: setup.frame_generation_target,
+            frame_generation_refresh: self.frame_generation_refresh(),
             frame_generation_state: self.frame_generation_state(),
             check_updates: setup.updates.check,
             update: setup.updates.offer(crate::whats_new::VERSION).map(|v| (v.to_owned(), setup.updates.notes.clone())),
@@ -1841,6 +1851,10 @@ impl XReveal {
                 self.store.update(|s| s.frame_generation = on);
                 self.apply_frame_generation();
             }
+            DrawerEvent::FrameGenerationTarget(target) => {
+                self.store.update(|s| s.frame_generation_target = target);
+                self.apply_frame_generation();
+            }
             DrawerEvent::StayAwake(on) => {
                 self.store.update(|s| s.stay_awake = on);
                 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2144,7 +2158,7 @@ fn frame_generation_json(state: crate::video::framegen::State) -> serde_json::Va
         State::Generating { game, shown, added } => {
             serde_json::json!({ "state": "Generating", "game_fps": game, "shown_fps": shown, "added_ms": added * 1000.0 })
         }
-        State::NothingToAdd { game } => serde_json::json!({ "state": "NothingToAdd", "game_fps": game }),
+        State::NothingToAdd { game, .. } => serde_json::json!({ "state": "NothingToAdd", "game_fps": game }),
     }
 }
 
