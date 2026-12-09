@@ -194,6 +194,9 @@ pub struct XReveal {
     /// Held while the Picture shows, so the display doesn't sleep mid-game (#215).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     display_awake: Option<crate::platform::DisplayAwake>,
+    /// Held while Stay awake is On (#256): the screen and the computer.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    stay_awake: Option<crate::platform::StayAwake>,
     /// Times the window was drawn since the last check, to notice when the UI goes still (#225).
     renders: u32,
     /// The wanted card was unplugged: open it again as soon as it is back.
@@ -310,6 +313,8 @@ impl XReveal {
             renders: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             display_awake: None,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            stay_awake: None,
             unplugged: false,
             next_retry: None,
             taken_over: None,
@@ -319,6 +324,9 @@ impl XReveal {
             store,
             _subscriptions: vec![save_on_quit, on_drawer],
         };
+        // From launch, before any access screen, as soon as the Remembered setup is read (#256).
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        this.apply_stay_awake();
         let follow = cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
             let placed = (window.bounds(), window.viewport_size(), window.scale_factor());
             if placed == this.placed {
@@ -747,12 +755,17 @@ impl XReveal {
     /// Holds the display awake while the Picture shows, and lets go on every other screen (#215).
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn keep_display_awake(&mut self, awake: bool) {
-        if awake == self.display_awake.is_some() {
-            return;
-        }
-        self.display_awake = awake.then(crate::platform::DisplayAwake::hold).flatten();
-        if awake && self.display_awake.is_none() {
+        if !hold_while(&mut self.display_awake, awake, crate::platform::DisplayAwake::hold) {
             crate::log::warn("app", "the OS refused to keep the display awake; it may sleep during play");
+        }
+    }
+
+    /// Stay awake (#256): holds the screen and the computer awake while the setting is On, on
+    /// every screen, from launch until quit. Independent of `keep_display_awake`.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn apply_stay_awake(&mut self) {
+        if !hold_while(&mut self.stay_awake, self.store.setup.stay_awake, crate::platform::StayAwake::hold) {
+            crate::log::warn("app", "the OS refused Stay awake; the screen and computer may sleep as usual");
         }
     }
 
@@ -927,6 +940,7 @@ impl XReveal {
             delay: setup.delay,
             side: setup.drawer_side,
             swipe: setup.drawer_swipe,
+            stay_awake: setup.stay_awake,
             check_updates: setup.updates.check,
             update: setup.updates.offer(crate::whats_new::VERSION).map(|v| (v.to_owned(), setup.updates.notes.clone())),
             update_check: self.update_check,
@@ -1773,6 +1787,11 @@ impl XReveal {
                 self.refresh_drawer(window, cx);
             }
             DrawerEvent::Swipe(on) => self.store.update(|s| s.drawer_swipe = on),
+            DrawerEvent::StayAwake(on) => {
+                self.store.update(|s| s.stay_awake = on);
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                self.apply_stay_awake();
+            }
             DrawerEvent::CheckNow => self.check_for_update(true, window, cx),
             DrawerEvent::DownloadUpdate => self.download_update(window, cx),
             DrawerEvent::RestartToUpdate => {
@@ -2416,11 +2435,50 @@ impl Render for DrawerWindow {
     }
 }
 
+/// Takes `hold()` into `slot` while `want`, at most once, and drops it (giving it back to the
+/// OS) when not. False when it was wanted but the OS refused it.
+fn hold_while<T>(slot: &mut Option<T>, want: bool, hold: impl FnOnce() -> Option<T>) -> bool {
+    if want != slot.is_some() {
+        *slot = if want { hold() } else { None };
+    }
+    !want || slot.is_some()
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{DrawerSide, Duration, FullscreenSwitch, Summary, content_origin, drawer_area, near_drawer_edge, saved_placement, screen_labels, stats_inset, stats_rows};
+    use super::{DrawerSide, Duration, FullscreenSwitch, Summary, content_origin, drawer_area, hold_while, near_drawer_edge, saved_placement, screen_labels, stats_inset, stats_rows};
     use crate::setup::{Corner, StatsBox};
+
+    /// Counts how many are held: taken in `new`, given back on `Drop`, like the OS holders.
+    struct Holder(std::rc::Rc<std::cell::Cell<i32>>);
+    impl Holder {
+        fn take(held: &std::rc::Rc<std::cell::Cell<i32>>) -> Option<Self> {
+            held.set(held.get() + 1);
+            Some(Self(held.clone()))
+        }
+    }
+    impl Drop for Holder {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() - 1);
+        }
+    }
+
+    #[test]
+    fn a_holder_is_taken_once_while_wanted_and_given_back_when_not() {
+        let held = std::rc::Rc::new(std::cell::Cell::new(0));
+        let mut slot = None;
+        assert!(hold_while(&mut slot, false, || Holder::take(&held)), "Off at launch: nothing taken");
+        assert_eq!(held.get(), 0);
+        assert!(hold_while(&mut slot, true, || Holder::take(&held)), "On at launch: taken");
+        assert_eq!(held.get(), 1);
+        assert!(hold_while(&mut slot, true, || Holder::take(&held)), "still On: not taken twice");
+        assert_eq!(held.get(), 1);
+        assert!(hold_while(&mut slot, false, || Holder::take(&held)), "switched Off: given back");
+        assert_eq!(held.get(), 0);
+        assert!(!hold_while(&mut slot, true, || None::<Holder>), "the OS refused: reported");
+        assert!(slot.is_none());
+    }
 
     #[test]
     fn a_window_mode_asked_for_during_the_fullscreen_slide_waits_for_its_end() {

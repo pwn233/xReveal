@@ -59,6 +59,9 @@ pub struct Setup {
     /// The Drawer swipe (#141): a sideways two-finger swipe on a trackpad opens and closes the
     /// Settings drawer. On unless turned off.
     pub drawer_swipe: bool,
+    /// Stay awake (#256): keeps the screen and the computer awake for as long as xReveal is open.
+    /// Off unless turned on.
+    pub stay_awake: bool,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -83,6 +86,7 @@ impl Default for Setup {
             sound_skipped: false,
             whats_new_seen: None,
             drawer_swipe: true,
+            stay_awake: false,
             updates: crate::update::Updates::default(),
         }
     }
@@ -680,6 +684,20 @@ mod tests {
         let above = (450.0, -1440.0, 2560.0, 1392.0);
         let above_left = WindowPlacement { x: 0.0, y: -1500.0, width: 1280.0, height: 720.0 };
         assert_eq!(above_left.fit_into(above), WindowPlacement { x: 458.0, y: -1420.0, width: 1280.0, height: 720.0 });
+    }
+
+    #[test]
+    fn stay_awake_is_off_unless_the_file_turns_it_on() {
+        assert!(!Setup::default().stay_awake, "Off by default (#256)");
+        let dir = TempDir::new("stay-awake");
+        std::fs::write(dir.file(), "version = 1\n").unwrap();
+        let Loaded::Setup(setup) = load(&dir.file()) else { panic!("should load") };
+        assert!(!setup.stay_awake, "a file from before Stay awake reads as Off");
+        let on = Setup { stay_awake: true, ..Setup::default() };
+        save(&dir.file(), &on).unwrap();
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("stay-awake = true"), "{text}");
+        assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
     }
 
     #[test]

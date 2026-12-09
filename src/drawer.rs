@@ -106,6 +106,8 @@ pub struct DrawerModel {
     pub side: DrawerSide,
     /// The Drawer swipe is on (#141).
     pub swipe: bool,
+    /// **Stay awake** is on (#256).
+    pub stay_awake: bool,
     /// **Check for updates** is on (#145).
     pub check_updates: bool,
     /// A newer release to offer, and its notes (#145).
@@ -138,6 +140,8 @@ pub enum DrawerEvent {
     Side(DrawerSide),
     /// The Drawer swipe turned on or off (#141).
     Swipe(bool),
+    /// **Stay awake** turned on or off (#256).
+    StayAwake(bool),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -210,6 +214,7 @@ pub mod hints {
     pub const FILL_MODE: &str = "How the console's 16:9 picture fits that shape";
     pub const STRENGTH: &str = "0% looks just like Stretch. Higher keeps the centre more natural and stretches the edges more.";
     pub const CUSTOM_RATIO: &str = "Width ÷ height of your own shape, like 2.39 for a cinema ratio";
+    pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
     pub const CHECK_UPDATES: &str = "Once a day, xReveal asks GitHub whether there's a newer version. Nothing else is sent.";
     pub const SWIPE: &str = if cfg!(target_os = "macos") {
@@ -709,7 +714,23 @@ impl SettingsDrawer {
             out.push(slider_setting("Smart stretch strength", hints::STRENGTH, &self.sliders.strength, label));
         }
         out.push(self.stats_settings(cx));
+        let stay_awake = chips(
+            "stay-awake",
+            &["On", "Off"],
+            if self.model.stay_awake { 0 } else { 1 },
+            cx.listener(|this, i: &usize, _, cx| this.set_stay_awake(*i == 0, cx)),
+        );
+        // Last on the tab, after the Performance box: it doesn't shape the picture (#256).
+        out.push(setting("Stay awake", hints::STAY_AWAKE, stay_awake));
         out
+    }
+
+    fn set_stay_awake(&mut self, on: bool, cx: &mut Context<Self>) {
+        if on != self.model.stay_awake {
+            self.model.stay_awake = on;
+            cx.emit(DrawerEvent::StayAwake(on));
+            cx.notify();
+        }
     }
 
     /// How xReveal itself looks: theme, accent, panel opacity, density, and the drawer's side.
@@ -1058,6 +1079,7 @@ impl SettingsDrawer {
                     && p.smart_stretch_strength == d.smart_stretch_strength
                     && self.model.window_mode == WindowMode::default()
                     && self.model.stats == StatsBox::default()
+                    && !self.model.stay_awake
                     && !self.custom_ratio
             }
             Tab::Colour => p.colour_range == d.colour_range && p.colour_space == d.colour_space && p.adjustments == d.adjustments,
@@ -1103,6 +1125,10 @@ impl SettingsDrawer {
                 if model.window_mode != WindowMode::default() {
                     model.window_mode = WindowMode::default();
                     events.push(DrawerEvent::WindowMode(model.window_mode));
+                }
+                if model.stay_awake {
+                    model.stay_awake = false;
+                    events.push(DrawerEvent::StayAwake(false));
                 }
             }
             Tab::Colour => {
