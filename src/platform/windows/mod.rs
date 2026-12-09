@@ -346,8 +346,15 @@ impl VideoPipeline {
 
     /// Timing for the Stats overlay.
     /// Frame generation on or off (#265): the video thread follows within a refresh or a frame.
-    pub fn set_frame_generation(&self, on: bool) {
-        lock(&self.shared.framegen).on = on;
+    pub fn set_frame_generation(&self, on: bool, target: Option<u32>) {
+        let mut shared = lock(&self.shared.framegen);
+        shared.on = on;
+        shared.target = target.map(f64::from);
+    }
+
+    /// The refresh rate Frame generation last saw, once it has run.
+    pub fn frame_generation_refresh(&self) -> Option<f64> {
+        Some(lock(&self.shared.framegen).refresh_hz).filter(|hz| *hz > 0.0)
     }
 
     /// What Frame generation is doing (Off while it's off).

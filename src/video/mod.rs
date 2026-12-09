@@ -35,6 +35,11 @@ pub struct VideoShared {
 pub struct FrameGenShared {
     /// The setting (the UI writes it).
     pub on: bool,
+    /// The Target in fps, or `None` to fill the refresh (the UI writes it).
+    pub target: Option<f64>,
+    /// The monitor's refresh rate while it runs, for the Target row's warning (the video thread
+    /// writes it; 0 until known).
+    pub refresh_hz: f64,
     /// What the video thread is doing (it writes it).
     pub state: framegen::State,
 }

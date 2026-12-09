@@ -212,6 +212,14 @@ impl SettingsDrawer {
                 {
                     rows.push(row("Frame generation", s, Nav::Choice { len: 2, at: (!self.model.frame_generation) as usize, pick: |this, i, _, cx| this.set_frame_generation(i == 0, cx) }));
                     s += 1;
+                    if self.model.frame_generation {
+                        rows.push(row("Target", s, Nav::Choice { len: 2, at: self.model.frame_generation_target.is_some() as usize, pick: |this, i, _, cx| this.choose_frame_generation_target(i == 1, cx) }));
+                        s += 1;
+                        if let Some(fps) = self.model.frame_generation_target {
+                            rows.push(row("Custom target", s, Nav::Slider { value: fps as f32, min: 1.0, max: super::MAX_TARGET as f32, step: 1.0, set: |this, v, w, cx| this.step_frame_generation_target(v, w, cx), press: None }));
+                            s += 1;
+                        }
+                    }
                 }
                 let stats = self.model.stats;
                 // Off, then the four corners, as on the little screen.

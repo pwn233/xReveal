@@ -320,6 +320,48 @@ pub fn nothing_to_add(game_rate: f64, refresh: f64) -> bool {
     game_rate >= refresh - FILLS_WITHIN
 }
 
+/// Which refreshes show a new picture when a Target below the refresh is set: spread as evenly
+/// as whole refreshes allow (60 on 180 Hz: every third; 100 on 180 Hz: every second or third).
+#[derive(Debug, Default)]
+pub struct Pace {
+    owed: f64,
+}
+
+impl Pace {
+    /// One refresh: whether it shows a new picture. With no target, or one at or above the
+    /// refresh, every refresh does.
+    pub fn tick(&mut self, target: Option<f64>, refresh_hz: f64) -> bool {
+        match target {
+            Some(target) if target > 0.0 && target < refresh_hz - 0.5 => {
+                self.owed += target / refresh_hz;
+                let due = self.owed >= 1.0 - 1e-9;
+                if due {
+                    self.owed -= 1.0;
+                }
+                due
+            }
+            _ => {
+                self.owed = 0.0;
+                true
+            }
+        }
+    }
+}
+
+/// What the Target row warns about: a target the screen can't show, or one it can only show
+/// unevenly.
+pub fn target_warning(target: u32, refresh_hz: f64) -> Option<String> {
+    let refresh = refresh_hz.round();
+    let target = target as f64;
+    if target > refresh {
+        Some(format!("Above your screen's {refresh} Hz refresh: it shows at most {refresh} fps."))
+    } else if (refresh / target).fract().abs() > 1e-6 {
+        Some(format!("{target} doesn't divide your screen's {refresh} Hz, so pictures stay up for uneven times and motion judders a little."))
+    } else {
+        None
+    }
+}
+
 /// What Frame generation is doing, for the hint and the performance box.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum State {
@@ -330,7 +372,7 @@ pub enum State {
     /// On and locked: `game` → `shown` fps, adding `added` seconds of lag.
     Generating { game: f64, shown: f64, added: f64 },
     /// On, but the game already fills the refresh: frames show as with it Off.
-    NothingToAdd { game: f64 },
+    NothingToAdd { game: f64, by_target: bool },
 }
 
 impl State {
@@ -360,7 +402,8 @@ pub fn hint_line(state: State) -> Option<String> {
         State::Generating { game, shown, added } => {
             Some(format!("Now {} → {} fps, adding {} ms.", game.round(), shown.round(), (added * 1000.0).round()))
         }
-        State::NothingToAdd { game } => Some(format!("Your game already runs at {} fps, your screen's refresh, so there's nothing to add.", game.round())),
+        State::NothingToAdd { game, by_target: false } => Some(format!("Your game already runs at {} fps, your screen's refresh, so there's nothing to add.", game.round())),
+        State::NothingToAdd { game, by_target: true } => Some(format!("Your game already runs at {} fps, your Target, so there's nothing to add.", game.round())),
     }
 }
 
@@ -605,7 +648,7 @@ mod tests {
         assert_eq!(generating.sound_delay_ms(0.0), 45);
         assert_eq!(generating.sound_delay_ms(0.040), 5, "only what it adds beyond Buffering");
         assert_eq!(State::Finding.sound_delay_ms(0.0), 0, "before the lock, frames show as with it Off");
-        assert_eq!(State::NothingToAdd { game: 120.0 }.sound_delay_ms(0.0), 0);
+        assert_eq!(State::NothingToAdd { game: 120.0, by_target: false }.sound_delay_ms(0.0), 0);
         assert_eq!(State::Off.sound_delay_ms(0.0), 0);
     }
 
@@ -641,7 +684,7 @@ mod tests {
         assert_eq!(hint_line(State::Finding).as_deref(), Some("Finding the game's frame rate…"));
         assert_eq!(hint_line(State::Generating { game: 30.0, shown: 179.8, added: 0.0451 }).as_deref(), Some("Now 30 → 180 fps, adding 45 ms."));
         assert_eq!(
-            hint_line(State::NothingToAdd { game: 120.0 }).as_deref(),
+            hint_line(State::NothingToAdd { game: 120.0, by_target: false }).as_deref(),
             Some("Your game already runs at 120 fps, your screen's refresh, so there's nothing to add.")
         );
         assert_eq!(State::Generating { game: 30.0, shown: 180.0, added: 0.045 }.rates(), Some((30.0, 180.0)));
@@ -672,5 +715,27 @@ mod tests {
         }
         clock.reset();
         assert_eq!(clock.new_frame(5.0, Some(30.0)), 5.0, "a fresh clock starts from the capture");
+    }
+
+    #[test]
+    fn a_target_spreads_new_pictures_evenly_over_the_refreshes() {
+        let run = |target: Option<f64>, refresh: f64, n: usize| {
+            let mut pace = Pace::default();
+            (0..n).map(|_| pace.tick(target, refresh)).collect::<Vec<_>>()
+        };
+        let pattern = |v: &[bool]| v.iter().map(|b| if *b { '1' } else { '.' }).collect::<String>();
+        assert_eq!(pattern(&run(Some(60.0), 180.0, 9)), "..1..1..1", "60 on 180 Hz: every third refresh");
+        assert_eq!(pattern(&run(Some(90.0), 180.0, 6)), ".1.1.1");
+        assert_eq!(run(Some(100.0), 180.0, 180).iter().filter(|b| **b).count(), 100, "100 a second, every second or third");
+        assert!(run(None, 180.0, 5).iter().all(|b| *b), "no target: every refresh");
+        assert!(run(Some(240.0), 180.0, 5).iter().all(|b| *b), "above the refresh: every refresh");
+    }
+
+    #[test]
+    fn the_target_warns_above_the_refresh_and_when_uneven() {
+        assert_eq!(target_warning(60, 180.0), None);
+        assert_eq!(target_warning(180, 179.96), None);
+        assert_eq!(target_warning(240, 180.0).as_deref(), Some("Above your screen's 180 Hz refresh: it shows at most 180 fps."));
+        assert!(target_warning(100, 180.0).is_some_and(|w| w.starts_with("100 doesn't divide")));
     }
 }

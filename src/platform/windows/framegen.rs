@@ -306,6 +306,9 @@ struct Generator<'s> {
     reported: bool,
     /// A refresh reached B's moment with no new frame waiting.
     starved: bool,
+    /// Which refreshes move the picture on under a Target, and the moment last shown.
+    pace: rules::Pace,
+    shown_moment: Option<f64>,
 }
 
 /// Runs Frame generation until it turns Off or the slot closes.
@@ -321,8 +324,13 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
             return Ok(Ended::Off);
         }
         g.refresh.follow(r);
-        let state = g.state();
-        lock(&shared.framegen).state = state;
+        let aim = lock(&shared.framegen).target;
+        let state = g.state(aim);
+        {
+            let mut framegen = lock(&shared.framegen);
+            framegen.state = state;
+            framegen.refresh_hz = g.refresh.hz;
+        }
         // Minimised, generation pauses (frames show as with it Off, unseen).
         let paused = rules::reset_for(rules::Event::Minimised).pause && unsafe { IsIconic(r.surface.parent) }.as_bool();
         let closed = if matches!(state, State::Generating { .. }) && !paused { g.each_refresh(r, slot, shared)? } else { g.as_with_it_off(r, slot, shared) };
@@ -365,14 +373,18 @@ impl<'s> Generator<'s> {
             shown_fps: None,
             reported: false,
             starved: false,
+            pace: rules::Pace::default(),
+            shown_moment: None,
         }
     }
 
     /// What it's doing: finding the cadence, generating, or nothing to add.
-    fn state(&mut self) -> State {
+    fn state(&mut self, aim: Option<f64>) -> State {
         let Some(rate) = self.cadence.rate() else { return State::Finding };
-        if rules::nothing_to_add(rate, self.refresh.hz) {
-            return State::NothingToAdd { game: rate };
+        // With a Target, that's the rate to fill.
+        let fill = aim.map_or(self.refresh.hz, |aim| aim.min(self.refresh.hz));
+        if rules::nothing_to_add(rate, fill) {
+            return State::NothingToAdd { game: rate, by_target: aim.is_some_and(|aim| aim < self.refresh.hz) };
         }
         // The hold is set once the lags have been measured on the locked clock for a second: the
         // ones from before the lock follow a different clock (at 1080p50 they once left the
@@ -384,7 +396,7 @@ impl<'s> Generator<'s> {
             self.hold = Some(Hold::for_lock(rate, self.lags.make_contiguous(), self.refresh.period()));
         }
         let hold = self.hold.expect("set above");
-        State::Generating { game: rate, shown: self.shown_fps.unwrap_or(self.refresh.hz), added: hold.lag }
+        State::Generating { game: rate, shown: self.shown_fps.unwrap_or(fill), added: hold.lag }
     }
 
     /// Back to Off: the last picture stays as it is; everything made here goes.
@@ -411,6 +423,7 @@ impl<'s> Generator<'s> {
         self.field_history = false;
         self.flow_valid = false;
         self.starved = false;
+        self.shown_moment = None;
     }
 
     /// Judges one capture: new or a Repeated frame, and what it does to the cadence. Returns the
@@ -540,7 +553,7 @@ impl<'s> Generator<'s> {
             Taken::TimedOut => {}
             Taken::Closed => return Ok(true),
         }
-        if !matches!(self.state(), State::Generating { .. }) {
+        if !matches!(self.state(lock(&shared.framegen).target), State::Generating { .. }) {
             // A new Video format or a new lock with nothing to add: show it as with it Off.
             return Ok(false);
         }
@@ -569,13 +582,21 @@ impl<'s> Generator<'s> {
             }
         }
 
+        // With a Target below the refresh, only some refreshes move the picture on, spread as
+        // evenly as whole refreshes allow; the rest show the same moment again.
+        let aim = lock(&shared.framegen).target;
+        let new_picture = self.pace.tick(aim, self.refresh.hz) || self.shown_moment.is_none();
+        if new_picture {
+            self.shown_moment = Some(moment);
+        }
+        let moment = self.shown_moment.unwrap_or(moment);
         let phase = match (self.a, self.b) {
             (Some(a), Some(b)) => rules::phase(moment, a.moment, b.moment, self.clock.interval(self.cadence.rate())),
             _ => 1.0,
         };
         self.draw(r, &target, shared, phase)?;
         unsafe { r.swap_chain.Present(1, DXGI_PRESENT(0)).ok()? };
-        self.count_present();
+        self.count_picture(new_picture);
         // Each real frame is timed to when its own moment is on screen: A's moment has passed
         // once this refresh is past phase 0 (a new B is taken in just as it does), B's at phase 1.
         for real in [self.a, self.b].into_iter().flatten() {
@@ -606,8 +627,10 @@ impl<'s> Generator<'s> {
         Ok(())
     }
 
-    fn count_present(&mut self) {
-        self.presents += 1;
+    /// Counts the pictures shown, for the shown rate: every refresh, or with a Target only those
+    /// that move the picture on.
+    fn count_picture(&mut self, new_picture: bool) {
+        self.presents += new_picture as u32;
         let elapsed = self.counted_since.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
             self.shown_fps = Some(self.presents as f64 / elapsed);

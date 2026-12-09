@@ -6,6 +6,7 @@
 //! keeps it hostable in its own window too (Windows draws it in a separate transparent window).
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{InputEvent, InputState, NumberInput};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::Icon;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -110,6 +111,10 @@ pub struct DrawerModel {
     pub stay_awake: bool,
     /// **Frame generation** is on (#265), and what it's doing, for its hint's second line.
     pub frame_generation: bool,
+    /// Its Target in fps (`None`: the refresh), and the refresh it last saw, for the warning.
+    pub frame_generation_target: Option<u32>,
+    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
+    pub frame_generation_refresh: Option<f64>,
     #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub frame_generation_state: crate::video::framegen::State,
     /// **Check for updates** is on (#145).
@@ -148,6 +153,8 @@ pub enum DrawerEvent {
     StayAwake(bool),
     /// **Frame generation** turned on or off (#265).
     FrameGeneration(bool),
+    /// Its **Target** changed: a rate in fps, or `None` for the refresh.
+    FrameGenerationTarget(Option<u32>),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -208,6 +215,10 @@ impl Tab {
 }
 
 /// Plain-language hint lines, one per setting (docs/spec/v1.md §2.3).
+/// Frame generation's Custom target: what it starts at, and the most it takes.
+const DEFAULT_TARGET: u32 = 60;
+pub(crate) const MAX_TARGET: u32 = 1000;
+
 pub mod hints {
     pub const CARD: &str = "The device your console is plugged into. Black picture on a PS5? Turn off HDCP in its HDMI settings.";
     pub const VIDEO_FORMAT: &str = "What the input sends. Changing it restarts the picture for a moment.";
@@ -223,6 +234,8 @@ pub mod hints {
     #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION: &str =
         "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
+    pub const FRAME_GENERATION_TARGET: &str = "How many pictures a second to show. Your refresh fills your screen; a lower number makes fewer in-between frames.";
+    pub const CUSTOM_TARGET: &str = "Pictures a second, such as 60.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
     pub const CHECK_UPDATES: &str = "Once a day, xReveal asks GitHub whether there's a newer version. Nothing else is sent.";
@@ -309,6 +322,8 @@ pub struct SettingsDrawer {
     meter: meter::Meter,
     custom_ratio: bool,
     sliders: Sliders,
+    /// Frame generation's Custom target, typed in.
+    target_input: Entity<InputState>,
     /// The selectors: Input (card), Video format, sound Input, Output (see [`chooser`]).
     choosers: [chooser::Chooser; chooser::COUNT],
     /// The selector whose list is open.
@@ -414,6 +429,17 @@ impl SettingsDrawer {
                 this.set_look(Look { opacity: value.round() / 100.0, ..this.model.look }, cx);
             }
         }));
+        let target_input = cx.new(|cx| {
+            InputState::new(window, cx).default_value(model.frame_generation_target.unwrap_or(DEFAULT_TARGET).to_string()).step(1.0).min(1.0).max(MAX_TARGET as f64)
+        });
+        subscriptions.push(cx.subscribe(&target_input, |this: &mut Self, input, event: &InputEvent, cx| {
+            if let InputEvent::Change = event
+                && this.model.frame_generation_target.is_some()
+                && let Ok(fps) = input.read(cx).value().trim().parse::<u32>()
+            {
+                this.set_frame_generation_target(Some(fps.clamp(1, MAX_TARGET)), cx);
+            }
+        }));
         let custom_ratio = preset_label(p.target_ratio).is_none();
         let mut this = Self {
             model: DrawerModel::default(),
@@ -427,6 +453,7 @@ impl SettingsDrawer {
             meter: meter::Meter::default(),
             custom_ratio,
             sliders,
+            target_input,
             choosers: Default::default(),
             open_chooser: None,
             update_hover: (false, false),
@@ -497,6 +524,11 @@ impl SettingsDrawer {
         ];
         for (state, value) in values {
             state.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        if let Some(fps) = model.frame_generation_target
+            && self.target_input.read(cx).value().trim().parse::<u32>().ok() != Some(fps)
+        {
+            self.target_input.update(cx, |input, cx| input.set_value(fps.to_string(), window, cx));
         }
 
         // Card list, with the one on screen selected.
@@ -732,7 +764,12 @@ impl SettingsDrawer {
         }
         // Not on macOS yet: the Mac port follows once it's measured on the M3 (#265).
         #[cfg(not(target_os = "macos"))]
-        out.push(self.frame_generation_setting(cx));
+        {
+            out.push(self.frame_generation_setting(cx));
+            if self.model.frame_generation {
+                out.extend(self.frame_generation_target_settings(cx));
+            }
+        }
         out.push(self.stats_settings(cx));
         let stay_awake = chips(
             "stay-awake",
@@ -756,6 +793,50 @@ impl SettingsDrawer {
         );
         let line = if self.model.frame_generation { crate::video::framegen::hint_line(self.model.frame_generation_state) } else { None };
         setting_lines("Frame generation", hints::FRAME_GENERATION, on_off, None, line)
+    }
+
+    /// Frame generation's Target, while it's On: the refresh, or a Custom rate typed in, with a
+    /// warning when the screen can't show it, or only unevenly.
+    #[cfg(not(target_os = "macos"))]
+    fn frame_generation_target_settings(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let target = self.model.frame_generation_target;
+        let which = chips(
+            "frame-generation-target",
+            &["Your refresh", "Custom"],
+            target.is_some() as usize,
+            cx.listener(|this, i: &usize, _, cx| this.choose_frame_generation_target(*i == 1, cx)),
+        );
+        let mut out = vec![setting("Target", hints::FRAME_GENERATION_TARGET, which)];
+        if let Some(fps) = target {
+            let input = div().w(px(140.)).child(NumberInput::new(&self.target_input).suffix(div().text_xs().child("fps")));
+            let warning = self.model.frame_generation_refresh.and_then(|hz| crate::video::framegen::target_warning(fps, hz));
+            out.push(setting_lines("Custom target", hints::CUSTOM_TARGET, input, None, warning));
+        }
+        out
+    }
+
+    /// Your refresh, or Custom at the rate last typed in.
+    #[cfg(not(target_os = "macos"))]
+    fn choose_frame_generation_target(&mut self, custom: bool, cx: &mut Context<Self>) {
+        let fps = self.target_input.read(cx).value().trim().parse::<u32>().unwrap_or(DEFAULT_TARGET).clamp(1, MAX_TARGET);
+        self.set_frame_generation_target(custom.then_some(fps), cx);
+    }
+
+    /// The Custom target from the arrow keys: the box follows.
+    #[cfg(not(target_os = "macos"))]
+    fn step_frame_generation_target(&mut self, fps: f32, window: &mut Window, cx: &mut Context<Self>) {
+        let fps = (fps.round() as u32).clamp(1, MAX_TARGET);
+        self.target_input.update(cx, |input, cx| input.set_value(fps.to_string(), window, cx));
+        self.set_frame_generation_target(Some(fps), cx);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn set_frame_generation_target(&mut self, target: Option<u32>, cx: &mut Context<Self>) {
+        if target != self.model.frame_generation_target {
+            self.model.frame_generation_target = target;
+            cx.emit(DrawerEvent::FrameGenerationTarget(target));
+            cx.notify();
+        }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1125,6 +1206,7 @@ impl SettingsDrawer {
                     && self.model.stats == StatsBox::default()
                     && !self.model.stay_awake
                     && !self.model.frame_generation
+                    && self.model.frame_generation_target.is_none()
                     && !self.custom_ratio
             }
             Tab::Colour => p.colour_range == d.colour_range && p.colour_space == d.colour_space && p.adjustments == d.adjustments,
@@ -1178,6 +1260,10 @@ impl SettingsDrawer {
                 if model.frame_generation {
                     model.frame_generation = false;
                     events.push(DrawerEvent::FrameGeneration(false));
+                }
+                if model.frame_generation_target.is_some() {
+                    model.frame_generation_target = None;
+                    events.push(DrawerEvent::FrameGenerationTarget(None));
                 }
             }
             Tab::Colour => {
