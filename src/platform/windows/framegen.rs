@@ -196,7 +196,10 @@ fn tex(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, uav: bool, rt
 
 /// Textures for one source size.
 struct Sized {
-    key: (u32, u32),
+    key: (u32, u32, bool),
+    /// NV12: the upload planes are the history (`FrameGen::hist`); no RGB copies.
+    nv12: bool,
+    n: usize,
     /// The real frames in RGB at source size, a ring (2, or 3 when scoring): `cur` is B.
     rgb: Vec<Tex>,
     /// Half-res luma pyramids, one per real frame in the ring.
@@ -223,7 +226,7 @@ struct ScoreTex {
 }
 
 impl Sized {
-    fn new(device: &ID3D11Device, w: u32, h: u32, score: bool) -> Result<Self> {
+    fn new(device: &ID3D11Device, w: u32, h: u32, score: bool, nv12: bool) -> Result<Self> {
         let mut sizes = [(0u32, 0u32); LEVELS];
         let (mut lw, mut lh) = (w.div_ceil(2), h.div_ceil(2));
         for size in sizes.iter_mut() {
@@ -291,8 +294,10 @@ impl Sized {
             None
         };
         Ok(Self {
-            key: (w, h),
-            rgb: (0..n).map(|_| tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)).collect::<Result<_>>()?,
+            key: (w, h, nv12),
+            nv12,
+            n,
+            rgb: (0..if nv12 { 0 } else { n }).map(|_| tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)).collect::<Result<_>>()?,
             lum: (0..n).map(|_| pyramid()).collect::<Result<_>>()?,
             flow: flow.try_into().ok().expect("LEVELS"),
             block: [field(bw, bh)?, field(bw, bh)?],
@@ -302,7 +307,7 @@ impl Sized {
     }
 
     fn n(&self) -> usize {
-        self.rgb.len()
+        self.n
     }
 }
 
@@ -330,6 +335,19 @@ struct FrameGen {
     median: ID3D11ComputeShader,
     select: ID3D11ComputeShader,
     score_cs: ID3D11ComputeShader,
+    luma_y: ID3D11ComputeShader,
+    score_nv12: ID3D11ComputeShader,
+    ps_nv12: ID3D11PixelShader,
+    /// NV12 path: the earlier frames' upload planes, newest first (A, then N-2 when scoring).
+    hist: VecDeque<super::Planes>,
+    force_rgb: bool,
+    /// Cadence: capture times of every frame and of new ones (last 6 s), the locked content rate,
+    /// and a lower rate waiting to be confirmed (rate, since).
+    all_times: VecDeque<f64>,
+    new_times: VecDeque<f64>,
+    locked: Option<f64>,
+    /// Lag of each new frame at the refresh it was taken in (s): the hold comes from these.
+    ingest_lags: VecDeque<f64>,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     params: ID3D11Buffer,
@@ -368,13 +386,19 @@ struct FrameGen {
 }
 
 fn compile(entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+    compile_with(entry, target, false)
+}
+
+fn compile_with(entry: PCSTR, target: PCSTR, nv12: bool) -> Result<Vec<u8>> {
+    use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
+    let macros = [D3D_SHADER_MACRO { Name: s!("NV12"), Definition: s!("1") }, D3D_SHADER_MACRO { Name: PCSTR::null(), Definition: PCSTR::null() }];
     unsafe {
         let (mut blob, mut errors) = (None, None);
         let result = windows::Win32::Graphics::Direct3D::Fxc::D3DCompile(
             SHADER.as_ptr() as *const _,
             SHADER.len(),
             s!("framegen.hlsl"),
-            None,
+            if nv12 { Some(macros.as_ptr()) } else { None },
             None,
             entry,
             target,
@@ -503,6 +527,25 @@ impl FrameGen {
                 median: cs(s!("cs_median"))?,
                 select: cs(s!("cs_select"))?,
                 score_cs: cs(s!("cs_score"))?,
+                luma_y: cs(s!("cs_luma_y"))?,
+                score_nv12: {
+                    let bytes = compile_with(s!("cs_score"), s!("cs_5_0"), true)?;
+                    let mut shader = None;
+                    device.CreateComputeShader(&bytes, None, Some(&mut shader))?;
+                    shader.expect("created")
+                },
+                ps_nv12: {
+                    let bytes = compile_with(s!("ps_gen"), s!("ps_5_0"), true)?;
+                    let mut shader = None;
+                    device.CreatePixelShader(&bytes, None, Some(&mut shader))?;
+                    shader.expect("created")
+                },
+                hist: VecDeque::new(),
+                force_rgb: std::env::var_os("XREVEAL_FRAMEGEN_RGB").is_some_and(|v| v == "1"),
+                all_times: VecDeque::new(),
+                new_times: VecDeque::new(),
+                locked: None,
+                ingest_lags: VecDeque::new(),
                 vs: vs.expect("created"),
                 ps: ps.expect("created"),
                 params: buffer(device, size_of::<ShaderParams>() as u32)?,
@@ -540,6 +583,8 @@ impl FrameGen {
     }
 
     fn reset(&mut self) {
+        self.hist.clear();
+        self.ingest_lags.clear();
         self.count = 0;
         self.history = false;
         self.a = None;
@@ -550,6 +595,9 @@ impl FrameGen {
     }
 
     fn interval(&self) -> f64 {
+        if let Some(rate) = self.locked {
+            return 1.0 / rate;
+        }
         let v: Vec<f64> = self.intervals.iter().copied().collect();
         if v.is_empty() {
             return 1.0 / 60.0;
@@ -607,28 +655,31 @@ impl FrameGen {
             // This refresh's moment on the source clock, and where it falls between A and B.
             let mut shown: Option<Real> = None;
             let mut phase = 1.0;
+            if ingested && let Some(b) = self.b {
+                self.ingest_lags.push_back(now - b.smooth);
+                while self.ingest_lags.len() > 60 {
+                    self.ingest_lags.pop_front();
+                }
+                let mut lags: Vec<f64> = self.ingest_lags.iter().copied().collect();
+                lags.sort_by(f64::total_cmp);
+                // The newest frame's lag when it's taken in, plus one content interval: its arrival
+                // lands at phase 0 of its pair, on average. Still scenes bring no new frames, so
+                // they leave the hold alone.
+                let target_hold = lags[lags.len() / 2] + self.interval() + 0.0005;
+                self.hold = Some(match self.hold {
+                    None => target_hold,
+                    Some(h) => h + 0.2 * (target_hold - h),
+                });
+            }
             if let Some(b) = self.b {
-                self.lags.push_back(now - b.smooth);
-                while self.lags.len() > 360 {
-                    self.lags.pop_front();
-                }
-                self.wakes += 1;
-                if self.hold.is_none() || self.wakes.is_multiple_of(30) {
-                    let mut lags: Vec<f64> = self.lags.iter().copied().collect();
-                    lags.sort_by(f64::total_cmp);
-                    // Median lag + half an interval puts the newest frame's arrival at phase 0 of
-                    // its pair, on average (pacing research §3.4).
-                    let target_hold = lags[lags.len() / 2] + self.interval() / 2.0 + 0.0005;
-                    self.hold = Some(match self.hold {
-                        None => target_hold,
-                        Some(h) => h + 0.25 * (target_hold - h),
-                    });
-                }
                 let moment = now - self.hold.unwrap_or(0.0);
                 if let Some(a) = self.a {
-                    let span = b.smooth - a.smooth;
-                    phase = if span > 0.0 { ((moment - a.smooth) / span).clamp(0.0, 1.0) } else { 1.0 };
-                    shown = if moment >= b.smooth { Some(b) } else if moment >= a.smooth { Some(a) } else { None };
+                    // After a still stretch A is old; the picture stood still until about one
+                    // content interval before B.
+                    let a_time = a.smooth.max(b.smooth - self.interval());
+                    let span = b.smooth - a_time;
+                    phase = if span > 0.0 { ((moment - a_time) / span).clamp(0.0, 1.0) } else { 1.0 };
+                    shown = if moment >= b.smooth { Some(b) } else if moment >= a_time { Some(a) } else { None };
                 } else {
                     shown = Some(b);
                 }
@@ -638,7 +689,7 @@ impl FrameGen {
                 (Some(info), Some(_)) if self.b.is_some() => {
                     let settings = *lock(&shared.picture);
                     let plan = picture::plan(info, &settings, (r.size.0 as f64, r.size.1 as f64));
-                    self.draw(&r.context, &target, &plan, phase, mode)?;
+                    self.draw(&r.context, &target, &plan, phase, mode, r.planes.as_ref())?;
                 }
                 _ => r.context.ClearRenderTargetView(&target, &[0.0, 0.0, 0.0, 1.0]),
             }
@@ -753,6 +804,10 @@ impl FrameGen {
         // compression noise. It carries no new moment, so it's left out of the content timeline.
         let capture = frame.stamps.capture;
         let fmt = frame.format;
+        self.all_times.push_back(capture);
+        while self.all_times.front().is_some_and(|t| *t < capture - 6.0) {
+            self.all_times.pop_front();
+        }
         if fmt.pixel_format != super::super::media::PixelFormat::Mjpeg {
             let step = if fmt.pixel_format == super::super::media::PixelFormat::Yuy2 { 2 } else { 1 };
             let grid: Vec<u8> = frame
@@ -789,14 +844,33 @@ impl FrameGen {
             }
             self.cadence = grid;
         }
+        self.new_times.push_back(capture);
+        while self.new_times.front().is_some_and(|t| *t < capture - 6.0) {
+            self.new_times.pop_front();
+        }
+        self.update_lock(capture);
+        let nv12 = fmt.pixel_format == super::super::media::PixelFormat::Nv12 && !self.force_rgb;
+        if nv12 {
+            // The planes just drawn become A; the oldest kept set is overwritten by this upload.
+            if let Some(planes) = r.planes.take() {
+                self.hist.push_front(planes);
+            }
+            let keep = if self.scoring { 2 } else { 1 };
+            if self.hist.len() > keep {
+                r.planes = self.hist.pop_back();
+            }
+        } else {
+            self.hist.clear();
+        }
         let (w, h) = r.upload(frame)?;
         // GPU time from here: the CPU decode and the upload copy are today's work too.
         if let Some(t) = timing {
             unsafe { r.context.End(&self.timings[t].stamps[1]) };
         }
         let info = FrameInfo { width: w, height: h, layout: layout(frame.format.pixel_format), os_squeezed: false };
-        if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
-            self.sized = Some(Sized::new(&self.device, w, h, self.scoring)?);
+        if self.sized.as_ref().map(|s| s.key) != Some((w, h, nv12)) {
+            self.sized = None;
+            self.sized = Some(Sized::new(&self.device, w, h, self.scoring, nv12)?);
             self.reset();
         }
         self.info = Some(info);
@@ -835,15 +909,26 @@ impl FrameGen {
             viewport: Rect { x: 0.0, y: 0.0, width: w as f64, height: h as f64 },
             params: ShaderParams { mapping: [0.0, 0.0, 1.0, 1.0], smart: [0.0; 4], ..plan.params },
         };
-        r.pass.encode(ctx, sized.rgb[cur].rtv.as_ref().expect("rtv"), r.planes.as_ref().expect("uploaded"), &resolve)?;
+        if !nv12 {
+            r.pass.encode(ctx, sized.rgb[cur].rtv.as_ref().expect("rtv"), r.planes.as_ref().expect("uploaded"), &resolve)?;
+        }
+        write(ctx, &self.params, &plan.params)?;
         unsafe {
             ctx.OMSetRenderTargets(None, None);
             ctx.CSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            ctx.CSSetConstantBuffers(0, Some(&[Some(self.params.clone())]));
             ctx.CSSetConstantBuffers(2, Some(&[Some(self.cs.clone())]));
         }
         let lum = &sized.lum[cur];
         let l0 = [lum[0].w as f32, lum[0].h as f32, 0.0, 0.0];
-        self.dispatch(ctx, &self.luma_rgb, [lum[0].w as f32, lum[0].h as f32, w as f32, h as f32], [0.0; 4], [0.0; 4], &[(4, &sized.rgb[cur])], (0, &lum[0]), (lum[0].w.div_ceil(8), lum[0].h.div_ceil(8)))?;
+        let groups0 = (lum[0].w.div_ceil(8), lum[0].h.div_ceil(8));
+        if nv12 {
+            let y = r.planes.as_ref().expect("uploaded").views[0].clone().expect("view");
+            let y = Tex { srv: y, uav: None, rtv: None, w, h };
+            self.dispatch(ctx, &self.luma_y, [lum[0].w as f32, lum[0].h as f32, w as f32, h as f32], [0.0; 4], [0.0; 4], &[(4, &y)], (0, &lum[0]), groups0)?;
+        } else {
+            self.dispatch(ctx, &self.luma_rgb, [lum[0].w as f32, lum[0].h as f32, w as f32, h as f32], [0.0; 4], [0.0; 4], &[(4, &sized.rgb[cur])], (0, &lum[0]), groups0)?;
+        }
         for k in 1..LEVELS {
             let size = [lum[k].w as f32, lum[k].h as f32, lum[k - 1].w as f32, lum[k - 1].h as f32];
             self.dispatch(ctx, &self.luma_down, size, [0.0; 4], [0.0; 4], &[(6, &lum[k - 1])], (0, &lum[k]), (lum[k].w.div_ceil(8), lum[k].h.div_ceil(8)))?;
@@ -853,7 +938,7 @@ impl FrameGen {
 
         // Score first: it reads last pair's block field as history before this pair replaces it.
         let mut scored = false;
-        if let Some(score) = sized.score.as_ref().filter(|_| self.count >= 3 && mode != Mode::Off) {
+        if let Some(score) = sized.score.as_ref().filter(|_| self.count >= 3 && mode != Mode::Off && (!nv12 || self.hist.len() >= 2)) {
             let (la, lb) = (&sized.lum[prev2], &sized.lum[cur]);
             self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &score.global), (1, 1))?;
             self.motion_field(ctx, sized, la, lb, None, &score.block_old, l0)?;
@@ -863,15 +948,23 @@ impl FrameGen {
             unsafe {
                 ctx.ClearUnorderedAccessViewUint(&score.uav, &[0; 4]);
                 write(ctx, &self.cs, &[[0.0, 0.0, w as f32, h as f32], [0.0; 4], [0.0; 4], l0])?;
-                ctx.CSSetShader(&self.score_cs, None);
-                ctx.CSSetShaderResources(0, Some(&[Some(sized.rgb[prev2].srv.clone()), Some(sized.rgb[cur].srv.clone()), Some(score.dense.srv.clone()), Some(score.global.srv.clone())]));
-                ctx.CSSetShaderResources(10, Some(&[Some(sized.rgb[prev].srv.clone()), Some(score.block_old.srv.clone())]));
+                if nv12 {
+                    let (bp, mp, ap) = (r.planes.as_ref().expect("uploaded"), &self.hist[0], &self.hist[1]);
+                    ctx.CSSetShader(&self.score_nv12, None);
+                    ctx.CSSetShaderResources(2, Some(&[Some(score.dense.srv.clone()), Some(score.global.srv.clone())]));
+                    ctx.CSSetShaderResources(11, Some(&[Some(score.block_old.srv.clone())]));
+                    ctx.CSSetShaderResources(12, Some(&[ap.views[0].clone(), ap.views[1].clone(), bp.views[0].clone(), bp.views[1].clone(), mp.views[0].clone(), mp.views[1].clone()]));
+                } else {
+                    ctx.CSSetShader(&self.score_cs, None);
+                    ctx.CSSetShaderResources(0, Some(&[Some(sized.rgb[prev2].srv.clone()), Some(sized.rgb[cur].srv.clone()), Some(score.dense.srv.clone()), Some(score.global.srv.clone())]));
+                    ctx.CSSetShaderResources(10, Some(&[Some(sized.rgb[prev].srv.clone()), Some(score.block_old.srv.clone())]));
+                }
                 let uav = [Some(score.uav.clone())];
                 ctx.CSSetUnorderedAccessViews(3, 1, Some(uav.as_ptr()), None);
                 ctx.Dispatch(w.div_ceil(2).div_ceil(8), h.div_ceil(2).div_ceil(8), 1);
                 let none: [Option<ID3D11UnorderedAccessView>; 1] = [None];
                 ctx.CSSetUnorderedAccessViews(3, 1, Some(none.as_ptr()), None);
-                ctx.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None, None, None, None, None]));
+                ctx.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None]));
                 let slot = score.next;
                 if !score.staging[slot].1 {
                     ctx.CopyResource(&score.staging[slot].0, &score.buffer);
@@ -879,7 +972,7 @@ impl FrameGen {
                 }
             }
         }
-        if scored && self.count.is_multiple_of(250) && self.count <= 1000
+        if scored && !nv12 && self.count.is_multiple_of(250) && self.count <= 1000
             && let Some(dir) = std::env::var_os("XREVEAL_FRAMEGEN_DUMP")
         {
             let sized = self.sized.as_ref().expect("made above");
@@ -992,14 +1085,12 @@ impl FrameGen {
     }
 
     /// This refresh's picture, at `phase` between A and B, into the swap chain.
-    fn draw(&self, ctx: &ID3D11DeviceContext, target: &ID3D11RenderTargetView, plan: &Plan, phase: f64, mode: Mode) -> Result<()> {
+    fn draw(&self, ctx: &ID3D11DeviceContext, target: &ID3D11RenderTargetView, plan: &Plan, phase: f64, mode: Mode, b_planes: Option<&super::Planes>) -> Result<()> {
         let sized = self.sized.as_ref().expect("checked");
-        let (cur, prev) = (self.cur, (self.cur + sized.n() - 1) % sized.n());
-        let a = if self.a.is_some() { &sized.rgb[prev] } else { &sized.rgb[cur] };
-        let b = &sized.rgb[cur];
+        let info = self.info.expect("checked");
         let mode_code = if mode == Mode::Flow { 2.0 } else { 1.0 };
         let gen_params: [[f32; 4]; 2] = [
-            [if self.a.is_some() { phase as f32 } else { 1.0 }, mode_code, b.w as f32, b.h as f32],
+            [if self.a.is_some() { phase as f32 } else { 1.0 }, mode_code, info.width as f32, info.height as f32],
             [self.show_vectors as u8 as f32, self.flow_valid as u8 as f32, 0.0, 0.0],
         ];
         write(ctx, &self.params, &plan.params)?;
@@ -1012,16 +1103,66 @@ impl FrameGen {
             ctx.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
             ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vs, None);
-            ctx.PSSetShader(&self.ps, None);
-            let flow = sized.dense.srv.clone();
-            ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), Some(b.srv.clone()), Some(flow), Some(self.global.srv.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone()), Some(self.gen_cb.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
-            ctx.Draw(3, 0);
+            let flow = sized.dense.srv.clone();
+            if sized.nv12 {
+                let b = b_planes.expect("uploaded");
+                let a = if self.a.is_some() { self.hist.front().unwrap_or(b) } else { b };
+                ctx.PSSetShader(&self.ps_nv12, None);
+                ctx.PSSetShaderResources(2, Some(&[Some(flow), Some(self.global.srv.clone())]));
+                ctx.PSSetShaderResources(12, Some(&[a.views[0].clone(), a.views[1].clone(), b.views[0].clone(), b.views[1].clone()]));
+                ctx.Draw(3, 0);
+                ctx.PSSetShaderResources(12, Some(&[None, None, None, None]));
+            } else {
+                let (cur, prev) = (self.cur, (self.cur + sized.n() - 1) % sized.n());
+                let a = if self.a.is_some() { &sized.rgb[prev] } else { &sized.rgb[cur] };
+                let b = &sized.rgb[cur];
+                ctx.PSSetShader(&self.ps, None);
+                ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), Some(b.srv.clone()), Some(flow), Some(self.global.srv.clone())]));
+                ctx.Draw(3, 0);
+            }
             // The RGB textures become render targets again on the next real frame.
             ctx.PSSetShaderResources(0, Some(&[None, None, None, None]));
         }
         Ok(())
+    }
+
+    /// The content rate, from where new frames land among the captures: a 30 fps game in a 60 fps
+    /// capture puts them on every other capture, in a 50 fps capture on a fixed 5-capture pattern.
+    /// A still scene only takes frames away, so the ones left still fit. Over the last 2.5 s, the
+    /// lowest standard rate whose pattern (at some phase) holds 95% of the new frames; judged only
+    /// when there are enough of them to tell (80% of that rate), else the last lock stays.
+    fn update_lock(&mut self, now: f64) {
+        const WINDOW: f64 = 2.5;
+        let recent: Vec<f64> = self.all_times.iter().copied().filter(|t| *t > now - WINDOW).collect();
+        if recent.len() < 20 {
+            return;
+        }
+        let capture_interval = (recent[recent.len() - 1] - recent[0]) / (recent.len() - 1) as f64;
+        let capture_rate = 1.0 / capture_interval;
+        let t0 = recent[0];
+        let slots: Vec<f64> = self.new_times.iter().filter(|t| **t >= t0).map(|t| ((t - t0) / capture_interval).round()).collect();
+        for rate in [24.0, 25.0, 30.0, 48.0, 50.0, 60.0] {
+            if rate > capture_rate + 1.5 {
+                break;
+            }
+            if (slots.len() as f64) < 0.8 * rate * (now - t0) {
+                continue;
+            }
+            let q = (rate / capture_rate).min(1.0);
+            let fit = (0..50)
+                .map(|j| {
+                    let phase = j as f64 / 50.0;
+                    let hits = slots.iter().filter(|k| ((*k * q + phase).floor() - ((*k - 1.0) * q + phase).floor()) >= 1.0).count();
+                    hits as f64 / slots.len() as f64
+                })
+                .fold(0.0, f64::max);
+            if fit >= 0.95 {
+                self.locked = Some(rate);
+                return;
+            }
+        }
     }
 }
 
@@ -1106,9 +1247,10 @@ impl Report {
             format!("Off · {real:.1} → {shown:.0} fps")
         } else {
             format!(
-                "{} · {real:.1} → {shown:.0} fps ({:.0} repeats/s left out) · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
+                "{} · {real:.1} → {shown:.0} fps ({:.0} repeats/s left out, content locked at {}) · GPU {per_generated:.2} ms/gen (draw {draw:.2}, per real {ingest:.2}) · {busy:.1}% · hold {hold:.0} ms{}",
                 mode.name(),
                 self.repeats as f64 / elapsed,
+                fg.locked.map_or("–".into(), |l| format!("{l:.0}")),
                 if fg.show_vectors { " · vectors" } else { "" }
             )
         };

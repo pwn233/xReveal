@@ -46,8 +46,8 @@ float4 weights(float t) {
     return 0.5 * float4(-t3 + 2.0 * t2 - t, 3.0 * t3 - 5.0 * t2 + 2.0, -3.0 * t3 + 4.0 * t2 + t, t3 - t2);
 }
 
-// The video shader's 5-fetch Catmull-Rom, on the RGB texture.
-float3 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
+// The video shader's 5-fetch Catmull-Rom, on any plane.
+float4 cr5(Texture2D<float4> plane, float2 position, float2 size) {
     float2 lp = position * size - 0.5;
     float2 li = floor(lp);
     float4 wx = weights(lp.x - li.x), wy = weights(lp.y - li.y);
@@ -57,8 +57,35 @@ float3 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
     float4 sum = sx.y * (sy.x * plane.SampleLevel(bilinear, float2(px.y, py.x) / size, 0) + sy.y * plane.SampleLevel(bilinear, float2(px.y, py.y) / size, 0)
                          + sy.z * plane.SampleLevel(bilinear, float2(px.y, py.z) / size, 0))
                + sy.y * (sx.x * plane.SampleLevel(bilinear, float2(px.x, py.y) / size, 0) + sx.z * plane.SampleLevel(bilinear, float2(px.z, py.y) / size, 0));
-    return saturate(sum.rgb / (sx.y + sy.y - sx.y * sy.y));
+    return sum / (sx.y + sy.y - sx.y * sy.y);
 }
+
+float3 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
+    return saturate(cr5(plane, position, size).rgb);
+}
+
+// The frames A, B (and the score's held-out middle). NV12: the upload planes themselves, kept as
+// history, turned into colour here as the video shader does. Otherwise: RGB at source size.
+#ifdef NV12
+Texture2D<float4> a_y : register(t12);
+Texture2D<float4> a_c : register(t13);
+Texture2D<float4> b_y : register(t14);
+Texture2D<float4> b_c : register(t15);
+Texture2D<float4> m_y : register(t16);
+Texture2D<float4> m_c : register(t17);
+float3 nv12_rgb(Texture2D<float4> y, Texture2D<float4> c, float2 uv) {
+    float4 ycc = float4(cr5(y, uv, sizes.xy).r, cr5(c, uv, sizes.zw).rg, 1.0);
+    float3 rgb = saturate(float3(dot(colour[0], ycc), dot(colour[1], ycc), dot(colour[2], ycc)));
+    return pow(rgb, misc.xxx);
+}
+float3 fetch_a(float2 uv, float2 size) { return nv12_rgb(a_y, a_c, uv); }
+float3 fetch_b(float2 uv, float2 size) { return nv12_rgb(b_y, b_c, uv); }
+float3 fetch_mid(int2 p, float2 size) { return nv12_rgb(m_y, m_c, (float2(p) + 0.5) / size); }
+#else
+float3 fetch_a(float2 uv, float2 size) { return catmull_rom_5(rgb_a, uv, size); }
+float3 fetch_b(float2 uv, float2 size) { return catmull_rom_5(rgb_b, uv, size); }
+float3 fetch_mid(int2 p, float2 size);
+#endif
 
 // Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5.
 static const float CUT = 0.16;          // mean |A - B| at 1/16 res: a scene cut
@@ -68,8 +95,8 @@ static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow
 // The picture at phase t between rgb_a and rgb_b at source UV `src`. `field` holds A → B motion
 // in UV; `fscale` maps source UV onto it (1 for the per-pixel field).
 float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors, bool raw = false) {
-    float3 a0 = catmull_rom_5(rgb_a, src, size);
-    float3 b0 = catmull_rom_5(rgb_b, src, size);
+    float3 a0 = fetch_a(src, size);
+    float3 b0 = fetch_b(src, size);
     float3 nearest = t < 0.5 ? a0 : b0;
     if (t <= 0.0) return a0;
     if (t >= 1.0) return b0;
@@ -82,8 +109,8 @@ float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, 
     float2 v = f.xy;
     float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
     conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
-    float3 a = catmull_rom_5(rgb_a, src - t * v, size);
-    float3 b = catmull_rom_5(rgb_b, src + (1.0 - t) * v, size);
+    float3 a = fetch_a(src - t * v, size);
+    float3 b = fetch_b(src + (1.0 - t) * v, size);
     if (raw) return lerp(a, b, t);
     // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
     float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
@@ -139,7 +166,10 @@ Texture2D<float> lum_a : register(t5);
 Texture2D<float> lum_b : register(t6);
 Texture2D<float4> parent : register(t7);
 Texture2D<float4> history : register(t8);   // last pair's block field (median'd)
-Texture2D<float4> rgb_mid : register(t10);  // score: the real N-1
+Texture2D<float4> rgb_mid : register(t10);  // score: the real N-1 (RGB path)
+#ifndef NV12
+float3 fetch_mid(int2 p, float2 size) { return rgb_mid.Load(int3(p, 0)).rgb; }
+#endif
 Texture2D<float4> flow_old : register(t11); // score: the first prototype's block field
 RWTexture2D<unorm float> out_lum : register(u0);
 RWTexture2D<float4> out_flow : register(u1);
@@ -158,6 +188,17 @@ void cs_luma_rgb(uint3 id : SV_DispatchThreadID) {
             l += luma(cs_rgb.Load(int3(min(p + int2(i, j), m), 0)).rgb);
         }
     }
+    out_lum[id.xy] = l * 0.25;
+}
+
+// Full-size Y plane → half-size luma (NV12 path).
+[numthreads(8, 8, 1)]
+void cs_luma_y(uint3 id : SV_DispatchThreadID) {
+    if (any(id.xy >= uint2(cs_size.xy))) return;
+    int2 p = int2(id.xy) * 2;
+    int2 m = int2(cs_size.zw) - 1;
+    float l = cs_rgb.Load(int3(min(p, m), 0)).r + cs_rgb.Load(int3(min(p + int2(1, 0), m), 0)).r
+            + cs_rgb.Load(int3(min(p + int2(0, 1), m), 0)).r + cs_rgb.Load(int3(min(p + int2(1, 1), m), 0)).r;
     out_lum[id.xy] = l * 0.25;
 }
 
@@ -404,14 +445,15 @@ void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     int2 p = int2(id.xy) * 2;
     if (all(p < int2(size))) {
         float2 src = (float2(p) + 0.5) / size;
-        float real = luma(rgb_mid.Load(int3(p, 0)).rgb);
+        float real = luma(fetch_mid(p, size));
         float4 g = global_stats.Load(int3(0, 0, 0));
         uint ow, oh;
         flow_old.GetDimensions(ow, oh);
         float2 old_scale = cs_more.xy / 8.0 / float2(ow, oh);
-        bool moving = abs(luma(rgb_a.Load(int3(p, 0)).rgb) - luma(rgb_b.Load(int3(p, 0)).rgb)) > 0.04;
+        float3 ra = fetch_a(src, size), rb = fetch_b(src, size);
+        bool moving = abs(luma(ra) - luma(rb)) > 0.04;
         float e[5];
-        e[0] = abs(luma(catmull_rom_5(rgb_a, src, size)) - real);
+        e[0] = abs(luma(ra) - real);
         e[1] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 1, false, g, false)) - real);
         e[2] = abs(luma(interpolate(flow_old, old_scale, src, 0.5, size, 2, true, g, false)) - real);
         e[3] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, g, false)) - real);
