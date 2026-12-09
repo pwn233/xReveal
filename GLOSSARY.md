@@ -81,6 +81,10 @@ _Avoid_: sidebar, settings window, overlay menu
 A sideways two-finger swipe on a trackpad (or Magic Mouse) that pulls the Settings drawer in or pushes it away: fingers moving away from the drawer's side open it, fingers moving toward it close it. On by default; it can be turned off.
 _Avoid_: gesture, swipe (alone)
 
+**Stay awake**
+A setting, off by default, that keeps the screen and the computer from going to sleep for as long as xReveal is open, even when no picture is showing. Closing the lid or choosing Sleep still sleeps the computer. Without it, xReveal keeps only the screen awake, and only while the picture shows.
+_Avoid_: caffeinate, keep-alive, no sleep
+
 **Access screen**
 On macOS, the screen shown before any picture until Camera access is given and Microphone access is given or skipped: two cards, Camera (needed) and Microphone (optional), each with its own button. Windows has no prompt; when its camera switch is off, the Blocked screen says so instead.
 _Avoid_: welcome screen, onboarding, permission dialog
@@ -102,8 +106,12 @@ The last picture, dimmed, with a "waiting for it" message, shown when the Source
 _Avoid_: disconnected error
 
 **Stats overlay**
-A small corner readout, toggled by F3, showing how long frames take from the Source to the screen, the real frame rate, dropped frames and the active Video format. Off by default. The app calls it the **performance box**.
+A small corner readout, toggled by F3, showing the lag from the console to the screen, the frame rate, Hiccups and the picture the Source sends. Off by default. The app calls it the **performance box**. It comes in four **box styles**: One line (the default), Verdict, Meters and Table.
 _Avoid_: debug overlay, FPS counter
+
+**Hiccup**
+A frame from the Source that was skipped or shown late, counted over the last minute. Nothing in the last minute reads as smooth; a few is a few hiccups; many is struggling.
+_Avoid_: dropped frame (alone), stutter
 
 **Audio route**
 Which audio input (usually the Source's own audio) xReveal plays, and which output device it plays to.
