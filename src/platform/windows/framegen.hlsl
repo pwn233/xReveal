@@ -3,14 +3,16 @@
 // Per real frame (compute): the frame, already turned into RGB at source size by the normal video
 // shader, gives a half-res luma pyramid (4 levels); global stats of the previous and new frame
 // (cut / fade / global motion); and, in Flow mode, a block-matching motion field (8x8 blocks,
-// coarse to fine, bilateral: A at x - v/2 against B at x + v/2), then a 3x3 median.
+// coarse to fine, bilateral: A at x - v/2 against B at x + v/2, with last pair's field as a
+// candidate), a 3x3 median, then a per-pixel choice among the nearby block vectors (half res).
 // Per refresh (pixel): the in-between picture at phase t between A (previous) and B (newest).
+// Score (XREVEAL_FRAMEGEN_SCORE=1): N-2 and N interpolated at t = 0.5 against the real N-1.
 //
 // Design after the AMD FidelityFX Optical Flow family (MIT), written from scratch; no LSFG code.
 
 SamplerState bilinear : register(s0);
 
-// ---------------------------------------------------------------- per refresh: the in-between picture
+// ---------------------------------------------------------------- shared
 
 cbuffer Params : register(b0) { // the video shader's own uniforms (only mapping / smart used here)
     float4 colour[3];
@@ -25,10 +27,77 @@ cbuffer Gen : register(b1) {
     float4 gen2; // x show vectors, y flow valid for this pair
 };
 
+cbuffer Cs : register(b2) {
+    float4 cs_size;   // xy output size, zw input size (texels)
+    float4 cs_search; // x radius (texels of this level), y coarsest (1/0), z lambda, w zero-vector bias
+    float4 cs_extra;  // x half-texel refine (1/0), y history scale, z history on (1/0)
+    float4 cs_more;   // xy level-0 luma size
+};
+
 Texture2D<float4> rgb_a : register(t0);
 Texture2D<float4> rgb_b : register(t1);
-Texture2D<float4> flow : register(t2);
+Texture2D<float4> flow : register(t2);       // per-pixel field at half res (v in UV, z match cost)
 Texture2D<float4> global_stats : register(t3);
+
+float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+float4 weights(float t) {
+    float t2 = t * t, t3 = t2 * t;
+    return 0.5 * float4(-t3 + 2.0 * t2 - t, 3.0 * t3 - 5.0 * t2 + 2.0, -3.0 * t3 + 4.0 * t2 + t, t3 - t2);
+}
+
+// The video shader's 5-fetch Catmull-Rom, on the RGB texture.
+float3 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
+    float2 lp = position * size - 0.5;
+    float2 li = floor(lp);
+    float4 wx = weights(lp.x - li.x), wy = weights(lp.y - li.y);
+    float3 sx = float3(wx.x, wx.y + wx.z, wx.w), sy = float3(wy.x, wy.y + wy.z, wy.w);
+    float3 px = li.x + 0.5 + float3(-1.0, wx.z / sx.y, 2.0);
+    float3 py = li.y + 0.5 + float3(-1.0, wy.z / sy.y, 2.0);
+    float4 sum = sx.y * (sy.x * plane.SampleLevel(bilinear, float2(px.y, py.x) / size, 0) + sy.y * plane.SampleLevel(bilinear, float2(px.y, py.y) / size, 0)
+                         + sy.z * plane.SampleLevel(bilinear, float2(px.y, py.z) / size, 0))
+               + sy.y * (sx.x * plane.SampleLevel(bilinear, float2(px.x, py.y) / size, 0) + sx.z * plane.SampleLevel(bilinear, float2(px.z, py.y) / size, 0));
+    return saturate(sum.rgb / (sx.y + sy.y - sx.y * sy.y));
+}
+
+// Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5.
+static const float CUT = 0.16;          // mean |A - B| at 1/16 res: a scene cut
+static const float MOTION = 0.045;      // Blend: mean |A - B| above this shows the nearest real frame
+static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow is unreliable
+
+// The picture at phase t between rgb_a and rgb_b at source UV `src`. `field` holds A → B motion
+// in UV; `fscale` maps source UV onto it (1 for the per-pixel field).
+float3 interpolate(Texture2D<float4> field, float2 fscale, float2 src, float t, float2 size, int mode, bool flow_ok, float4 g, bool vectors) {
+    float3 a0 = catmull_rom_5(rgb_a, src, size);
+    float3 b0 = catmull_rom_5(rgb_b, src, size);
+    float3 nearest = t < 0.5 ? a0 : b0;
+    if (t <= 0.0) return a0;
+    if (t >= 1.0) return b0;
+    if (g.z > CUT) return nearest;
+    float3 blend = lerp(a0, b0, t);
+    if (mode == 1 || !flow_ok) {
+        return g.z > MOTION ? nearest : blend;
+    }
+    float4 f = field.SampleLevel(bilinear, src * fscale, 0);
+    float2 v = f.xy;
+    float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
+    conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
+    float3 a = catmull_rom_5(rgb_a, src - t * v, size);
+    float3 b = catmull_rom_5(rgb_b, src + (1.0 - t) * v, size);
+    // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
+    float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
+    float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
+    // A pixel that didn't change (HUD, text over a moving world): no warp.
+    float still = 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03);
+    float3 o = lerp(blend, warped, conf * (1.0 - still));
+    if (vectors) {
+        float2 px = v * size;
+        o = lerp(o, float3(saturate(0.5 + px / 40.0), 1.0 - conf), 0.6);
+    }
+    return o;
+}
+
+// ---------------------------------------------------------------- per refresh: the in-between picture
 
 struct VertexOut {
     float4 position : SV_Position;
@@ -56,85 +125,25 @@ float2 source_uv(float2 uv) {
     return float2(u, v);
 }
 
-float4 weights(float t) {
-    float t2 = t * t, t3 = t2 * t;
-    return 0.5 * float4(-t3 + 2.0 * t2 - t, 3.0 * t3 - 5.0 * t2 + 2.0, -3.0 * t3 + 4.0 * t2 + t, t3 - t2);
-}
-
-// The video shader's 5-fetch Catmull-Rom, on the RGB texture.
-float3 catmull_rom_5(Texture2D<float4> plane, float2 position, float2 size) {
-    float2 lp = position * size - 0.5;
-    float2 li = floor(lp);
-    float4 wx = weights(lp.x - li.x), wy = weights(lp.y - li.y);
-    float3 sx = float3(wx.x, wx.y + wx.z, wx.w), sy = float3(wy.x, wy.y + wy.z, wy.w);
-    float3 px = li.x + 0.5 + float3(-1.0, wx.z / sx.y, 2.0);
-    float3 py = li.y + 0.5 + float3(-1.0, wy.z / sy.y, 2.0);
-    float4 sum = sx.y * (sy.x * plane.SampleLevel(bilinear, float2(px.y, py.x) / size, 0) + sy.y * plane.SampleLevel(bilinear, float2(px.y, py.y) / size, 0)
-                         + sy.z * plane.SampleLevel(bilinear, float2(px.y, py.z) / size, 0))
-               + sy.y * (sx.x * plane.SampleLevel(bilinear, float2(px.x, py.y) / size, 0) + sx.z * plane.SampleLevel(bilinear, float2(px.z, py.y) / size, 0));
-    return saturate(sum.rgb / (sx.y + sy.y - sx.y * sy.y));
-}
-
-float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
-
-// Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5.
-static const float CUT = 0.16;          // mean |A - B| at 1/16 res: a scene cut
-static const float MOTION = 0.045;      // Blend: mean |A - B| above this shows the nearest real frame
-static const float FADE = 0.012;        // |mean A - mean B|: a fade, where flow is unreliable
-
 float4 ps_gen(VertexOut i) : SV_Target {
-    float t = gen.x;
-    int mode = int(gen.y + 0.5);
-    float2 size = gen.zw;
-    float2 src = source_uv(i.uv);
-    float3 a0 = catmull_rom_5(rgb_a, src, size);
-    float3 b0 = catmull_rom_5(rgb_b, src, size);
-    float3 nearest = t < 0.5 ? a0 : b0;
     float4 g = global_stats.Load(int3(0, 0, 0)); // mean A, mean B, mean |A - B|
-    if (t <= 0.0) return float4(a0, 1.0);
-    if (t >= 1.0) return float4(b0, 1.0);
-    if (g.z > CUT) return float4(nearest, 1.0);
-    float3 blend = lerp(a0, b0, t);
-    if (mode == 1 || gen2.y < 0.5) {
-        return float4(g.z > MOTION ? nearest : blend, 1.0);
-    }
-
-    float4 f = flow.SampleLevel(bilinear, src, 0);
-    float2 v = f.xy; // A → B motion, in source UV
-    // How well the block matched (mean |A - B| per texel at the best vector).
-    float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
-    conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE);
-    float3 a = catmull_rom_5(rgb_a, src - t * v, size);
-    float3 b = catmull_rom_5(rgb_b, src + (1.0 - t) * v, size);
-    // The two warps disagree (occlusion, wrong vector): trust the nearer real frame's warp.
-    float disagree = saturate((abs(luma(a) - luma(b)) - 0.06) / 0.08);
-    float3 warped = lerp(lerp(a, b, t), t < 0.5 ? a : b, disagree);
-    // A pixel that didn't change (HUD, text over a moving world): no warp.
-    float still = 1.0 - saturate((abs(luma(a0) - luma(b0)) - 0.012) / 0.03);
-    float3 o = lerp(blend, warped, conf * (1.0 - still));
-    if (gen2.x > 0.5) {
-        // F9: the motion field over the picture (red/green = x/y, blue = low confidence).
-        float2 px = v * size;
-        o = lerp(o, float3(saturate(0.5 + px / 40.0), 1.0 - conf), 0.6);
-    }
+    float3 o = interpolate(flow, 1.0, source_uv(i.uv), gen.x, gen.zw, int(gen.y + 0.5), gen2.y > 0.5, g, gen2.x > 0.5);
     return float4(o, 1.0);
 }
 
 // ---------------------------------------------------------------- per real frame: compute
 
-cbuffer Cs : register(b2) {
-    float4 cs_size;   // xy output size, zw input size (texels)
-    float4 cs_search; // x radius (texels of this level), y coarsest (1/0), z lambda, w zero-vector bias
-    float4 cs_extra;  // x half-texel refine (1/0)
-};
-
 Texture2D<float4> cs_rgb : register(t4);
 Texture2D<float> lum_a : register(t5);
 Texture2D<float> lum_b : register(t6);
 Texture2D<float4> parent : register(t7);
+Texture2D<float4> history : register(t8);   // last pair's block field (median'd)
+Texture2D<float4> rgb_mid : register(t10);  // score: the real N-1
+Texture2D<float4> flow_old : register(t11); // score: the first prototype's block field
 RWTexture2D<unorm float> out_lum : register(u0);
 RWTexture2D<float4> out_flow : register(u1);
 RWTexture2D<float4> out_global : register(u2);
+RWByteAddressBuffer score_out : register(u3);
 
 // Full-size RGB → half-size luma (2x2 box: also takes the edge off MJPEG noise).
 [numthreads(8, 8, 1)]
@@ -218,18 +227,27 @@ void argmin(uint tid, float cost, float sad, float2 v) {
     }
 }
 
+// Last pair's vector for the block centred at `centre` (UV), scaled to this pair's span.
+float2 from_history(float2 centre) {
+    uint hw, hh;
+    history.GetDimensions(hw, hh);
+    return history.SampleLevel(bilinear, centre * cs_more.xy / 8.0 / float2(hw, hh), 0).xy * cs_extra.y;
+}
+
 [numthreads(64, 1, 1)]
 void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     float2 texel = 1.0 / cs_size.zw;
     float2 origin = (float2(gid.xy) * 8.0 + 0.5) * texel;
     float2 centre = (float2(gid.xy) * 8.0 + 4.0) * texel;
     float lambda = cs_search.z;
+    bool use_history = cs_extra.z > 0.5;
     float cost = 1e9, sad = 1e9;
     float2 best = 0.0;
     float2 pred = 0.0;
 
     if (cs_search.y > 0.5) {
-        // Coarsest: an exhaustive search around zero, radius r, the zero vector biased.
+        // Coarsest: an exhaustive search around zero, radius r, the zero vector biased; plus
+        // last pair's vector, which reaches past the radius on fast pans.
         int r = int(cs_search.x);
         int side = 2 * r + 1;
         for (int c = int(tid); c < side * side; c += 64) {
@@ -238,8 +256,14 @@ void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
             float k = (c == side * side / 2) ? s * cs_search.w : s + lambda * length(v / texel);
             if (k < cost) { cost = k; sad = s; best = v; }
         }
+        if (use_history && tid == 0) {
+            float2 v = from_history(centre);
+            float s = block_sad(origin, v, texel);
+            if (s < cost) { cost = s; sad = s; best = v; }
+        }
     } else {
-        // Candidates from the coarser level (this block's parent and 4 neighbours), and zero.
+        // Candidates from the coarser level (this block's parent and 4 neighbours), zero, and
+        // last pair's vector.
         uint pw, ph;
         parent.GetDimensions(pw, ph);
         int2 pc = clamp(int2(floor(centre * cs_size.zw * 0.5 / 8.0)), int2(0, 0), int2(pw, ph) - 1);
@@ -251,6 +275,8 @@ void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
         } else if (tid == 5) {
             float s = block_sad(origin, 0.0, texel);
             cost = s * cs_search.w + lambda * length(pred / texel); sad = s; best = 0.0;
+        } else if (tid == 6 && use_history) {
+            keep(cost, sad, best, from_history(centre), origin, texel, pred, lambda);
         }
         argmin(tid, cost, sad, best);
         float2 around = gs_v[0];
@@ -281,7 +307,6 @@ void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
 
 // 3x3 median of the finest field (per component), from `parent`.
 float median9(float v[9]) {
-    // Partial selection sort: the 5th smallest.
     [unroll] for (int i = 0; i < 5; i++) {
         [unroll] for (int j = i + 1; j < 9; j++) {
             float lo = min(v[i], v[j]), hi = max(v[i], v[j]);
@@ -304,5 +329,98 @@ void cs_median(uint3 id : SV_DispatchThreadID) {
             k++;
         }
     }
-    out_flow[id.xy] = float4(median9(xs), median9(ys), median9(ss), parent.Load(int3(id.xy, 0)).w);
+    out_flow[id.xy] = float4(median9(xs), median9(ys), median9(ss), 0.0);
+}
+
+// Mean |A(x - v/2) - B(x + v/2)| over the 3x3 texels around x (UV), at half res.
+float pixel_cost(float2 x, float2 v, float2 texel) {
+    float2 h = 0.5 * v;
+    float s = 0.0;
+    [unroll] for (int j = -1; j <= 1; j++) {
+        [unroll] for (int i = -1; i <= 1; i++) {
+            float2 o = float2(i, j) * texel;
+            s += abs(lum_a.SampleLevel(bilinear, x - h + o, 0) - lum_b.SampleLevel(bilinear, x + h + o, 0));
+        }
+    }
+    return s / 9.0;
+}
+
+// Per half-res pixel: the best of the smoothed block vector, the 3x3 nearby block vectors and
+// zero, so a moving edge doesn't drag its 16x16 block's background along with it. A group is one
+// 8x8 block, so the 9 neighbour vectors and zero are the same for all its threads: each one's
+// shifted 10x10 patches of A and B are loaded once into group memory.
+groupshared float tile_a[10][10];
+groupshared float tile_b[10][10];
+[numthreads(8, 8, 1)]
+void cs_select(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex) {
+    int2 pix = int2(gid.xy) * 8 + int2(gt.xy);
+    float2 texel = 1.0 / cs_size.xy;
+    float2 x = (float2(pix) + 0.5) * texel;
+    uint fw, fh;
+    parent.GetDimensions(fw, fh);
+    float2 vb = parent.SampleLevel(bilinear, (float2(pix) + 0.5) / 8.0 / float2(fw, fh), 0).xy;
+    const float lambda = 0.001;
+    float s = pixel_cost(x, vb, texel);
+    float cost = s, sad = s;
+    float2 best = vb;
+    int2 bc = int2(gid.xy);
+    for (int c = 0; c < 10; c++) {
+        float2 v = c < 9 ? parent.Load(int3(clamp(bc + int2(c % 3 - 1, c / 3 - 1), int2(0, 0), int2(fw, fh) - 1), 0)).xy : float2(0.0, 0.0);
+        float2 h = 0.5 * v;
+        GroupMemoryBarrierWithGroupSync();
+        for (int i = int(gi); i < 100; i += 64) {
+            float2 u = (float2(bc * 8 + int2(i % 10, i / 10) - 1) + 0.5) * texel;
+            tile_a[i / 10][i % 10] = lum_a.SampleLevel(bilinear, u - h, 0);
+            tile_b[i / 10][i % 10] = lum_b.SampleLevel(bilinear, u + h, 0);
+        }
+        GroupMemoryBarrierWithGroupSync();
+        float e = 0.0;
+        [unroll] for (int j = 0; j < 3; j++) {
+            [unroll] for (int k = 0; k < 3; k++) {
+                e += abs(tile_a[gt.y + j][gt.x + k] - tile_b[gt.y + j][gt.x + k]);
+            }
+        }
+        e /= 9.0;
+        float total = c < 9 ? e + lambda * length((v - vb) / texel) : e * 0.95 + lambda * length(vb / texel);
+        if (total < cost) { cost = total; sad = e; best = v; }
+    }
+    if (all(pix < int2(cs_size.xy))) {
+        out_flow[pix] = float4(best, sad, 0.0);
+    }
+}
+
+// Score: N-2 (rgb_a) and N (rgb_b) interpolated at t = 0.5, against the real N-1, on every other
+// pixel in each direction. Sums |error| x 1000 in luma for: repeat, Blend, the first Flow
+// (block field, no history), the new Flow (history + per-pixel field); then the count of pixels
+// more than 20/255 off for each; then the samples.
+groupshared uint gs_acc[9];
+[numthreads(8, 8, 1)]
+void cs_score(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if (gi < 9) gs_acc[gi] = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float2 size = cs_size.zw;
+    int2 p = int2(id.xy) * 2;
+    if (all(p < int2(size))) {
+        float2 src = (float2(p) + 0.5) / size;
+        float real = luma(rgb_mid.Load(int3(p, 0)).rgb);
+        float4 g = global_stats.Load(int3(0, 0, 0));
+        uint ow, oh;
+        flow_old.GetDimensions(ow, oh);
+        float2 old_scale = cs_more.xy / 8.0 / float2(ow, oh);
+        float e[4];
+        e[0] = abs(luma(catmull_rom_5(rgb_a, src, size)) - real);
+        e[1] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 1, false, g, false)) - real);
+        e[2] = abs(luma(interpolate(flow_old, old_scale, src, 0.5, size, 2, true, g, false)) - real);
+        e[3] = abs(luma(interpolate(flow, 1.0, src, 0.5, size, 2, true, g, false)) - real);
+        [unroll] for (int k = 0; k < 4; k++) {
+            InterlockedAdd(gs_acc[k], uint(e[k] * 1000.0 + 0.5));
+            InterlockedAdd(gs_acc[4 + k], e[k] > 0.08 ? 1u : 0u);
+        }
+        InterlockedAdd(gs_acc[8], 1u);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi < 9) {
+        uint ignored;
+        score_out.InterlockedAdd(gi * 4, gs_acc[gi], ignored);
+    }
 }

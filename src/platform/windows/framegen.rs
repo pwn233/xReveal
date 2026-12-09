@@ -194,16 +194,33 @@ fn tex(device: &ID3D11Device, w: u32, h: u32, format: DXGI_FORMAT, uav: bool, rt
 /// Textures for one source size.
 struct Sized {
     key: (u32, u32),
-    /// The real frames in RGB at source size, ping-pong: `cur` is B, the other A.
-    rgb: [Tex; 2],
-    /// Half-res luma pyramids, one per real frame.
-    lum: [[Tex; LEVELS]; 2],
+    /// The real frames in RGB at source size, a ring (2, or 3 when scoring): `cur` is B.
+    rgb: Vec<Tex>,
+    /// Half-res luma pyramids, one per real frame in the ring.
+    lum: Vec<[Tex; LEVELS]>,
+    /// Scratch: one block field per level.
     flow: [Tex; LEVELS],
-    flow_final: Tex,
+    /// The live pair's block field after the median, ping-pong: the other one is last pair's.
+    block: [Tex; 2],
+    /// The live pair's per-pixel field (half res).
+    dense: Tex,
+    score: Option<ScoreTex>,
+}
+
+/// What only the score needs.
+struct ScoreTex {
+    global: Tex,
+    block_old: Tex,
+    block_new: Tex,
+    dense: Tex,
+    buffer: ID3D11Buffer,
+    uav: ID3D11UnorderedAccessView,
+    staging: Vec<(ID3D11Buffer, bool)>,
+    next: usize,
 }
 
 impl Sized {
-    fn new(device: &ID3D11Device, w: u32, h: u32) -> Result<Self> {
+    fn new(device: &ID3D11Device, w: u32, h: u32, score: bool) -> Result<Self> {
         let mut sizes = [(0u32, 0u32); LEVELS];
         let (mut lw, mut lh) = (w.div_ceil(2), h.div_ceil(2));
         for size in sizes.iter_mut() {
@@ -215,17 +232,74 @@ impl Sized {
             let v: Vec<Tex> = sizes.iter().map(|&(lw, lh)| tex(device, lw, lh, DXGI_FORMAT_R8_UNORM, true, false)).collect::<Result<_>>()?;
             Ok(v.try_into().ok().expect("LEVELS"))
         };
-        let flow: Vec<Tex> = sizes
-            .iter()
-            .map(|&(lw, lh)| tex(device, lw.div_ceil(8), lh.div_ceil(8), DXGI_FORMAT_R16G16B16A16_FLOAT, true, false))
-            .collect::<Result<_>>()?;
+        let field = |w: u32, h: u32| tex(device, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, true, false);
+        let flow: Vec<Tex> = sizes.iter().map(|&(lw, lh)| field(lw.div_ceil(8), lh.div_ceil(8))).collect::<Result<_>>()?;
+        let (bw, bh) = (sizes[0].0.div_ceil(8), sizes[0].1.div_ceil(8));
+        let n = if score { 3 } else { 2 };
+        let score = if score {
+            unsafe {
+                let mut buffer = None;
+                device.CreateBuffer(
+                    &D3D11_BUFFER_DESC {
+                        ByteWidth: 64,
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_UNORDERED_ACCESS.0 as u32,
+                        MiscFlags: D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut buffer),
+                )?;
+                let buffer = buffer.expect("created");
+                let mut uav = None;
+                device.CreateUnorderedAccessView(
+                    &buffer,
+                    Some(&D3D11_UNORDERED_ACCESS_VIEW_DESC {
+                        Format: DXGI_FORMAT_R32_TYPELESS,
+                        ViewDimension: D3D11_UAV_DIMENSION_BUFFER,
+                        Anonymous: D3D11_UNORDERED_ACCESS_VIEW_DESC_0 {
+                            Buffer: D3D11_BUFFER_UAV { FirstElement: 0, NumElements: 16, Flags: D3D11_BUFFER_UAV_FLAG_RAW.0 as u32 },
+                        },
+                    }),
+                    Some(&mut uav),
+                )?;
+                let mut staging = Vec::new();
+                for _ in 0..4 {
+                    let mut b = None;
+                    device.CreateBuffer(
+                        &D3D11_BUFFER_DESC { ByteWidth: 64, Usage: D3D11_USAGE_STAGING, CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32, ..Default::default() },
+                        None,
+                        Some(&mut b),
+                    )?;
+                    staging.push((b.expect("created"), false));
+                }
+                Some(ScoreTex {
+                    global: tex(device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, true, false)?,
+                    block_old: field(bw, bh)?,
+                    block_new: field(bw, bh)?,
+                    dense: field(sizes[0].0, sizes[0].1)?,
+                    buffer,
+                    uav: uav.expect("created"),
+                    staging,
+                    next: 0,
+                })
+            }
+        } else {
+            None
+        };
         Ok(Self {
             key: (w, h),
-            rgb: [tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)?, tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)?],
-            lum: [pyramid()?, pyramid()?],
-            flow_final: tex(device, sizes[0].0.div_ceil(8), sizes[0].1.div_ceil(8), DXGI_FORMAT_R16G16B16A16_FLOAT, true, false)?,
+            rgb: (0..n).map(|_| tex(device, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, false, true)).collect::<Result<_>>()?,
+            lum: (0..n).map(|_| pyramid()).collect::<Result<_>>()?,
             flow: flow.try_into().ok().expect("LEVELS"),
+            block: [field(bw, bh)?, field(bw, bh)?],
+            dense: field(sizes[0].0, sizes[0].1)?,
+            score,
         })
+    }
+
+    fn n(&self) -> usize {
+        self.rgb.len()
     }
 }
 
@@ -251,6 +325,8 @@ struct FrameGen {
     global_cs: ID3D11ComputeShader,
     motion: ID3D11ComputeShader,
     median: ID3D11ComputeShader,
+    select: ID3D11ComputeShader,
+    score_cs: ID3D11ComputeShader,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     params: ID3D11Buffer,
@@ -261,6 +337,12 @@ struct FrameGen {
     global: Tex,
     sized: Option<Sized>,
     cur: usize,
+    /// Real frames taken in since the last reset.
+    count: u32,
+    /// Which of `Sized::block` is this pair's; the other is last pair's when `history` is set.
+    block_cur: usize,
+    history: bool,
+    scoring: bool,
     a: Option<Real>,
     b: Option<Real>,
     info: Option<FrameInfo>,
@@ -387,16 +469,22 @@ impl FrameGen {
                 global_cs: cs(s!("cs_global"))?,
                 motion: cs(s!("cs_motion"))?,
                 median: cs(s!("cs_median"))?,
+                select: cs(s!("cs_select"))?,
+                score_cs: cs(s!("cs_score"))?,
                 vs: vs.expect("created"),
                 ps: ps.expect("created"),
                 params: buffer(device, size_of::<ShaderParams>() as u32)?,
                 gen_cb: buffer(device, 32)?,
-                cs: buffer(device, 48)?,
+                cs: buffer(device, 64)?,
                 sampler: sampler.expect("created"),
                 rasterizer: rasterizer.expect("created"),
                 global: tex(device, 1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, true, false)?,
                 sized: None,
                 cur: 0,
+                count: 0,
+                block_cur: 0,
+                history: false,
+                scoring: std::env::var_os("XREVEAL_FRAMEGEN_SCORE").is_some_and(|v| v == "1"),
                 a: None,
                 b: None,
                 info: None,
@@ -418,6 +506,8 @@ impl FrameGen {
     }
 
     fn reset(&mut self) {
+        self.count = 0;
+        self.history = false;
         self.a = None;
         self.b = None;
         self.flow_valid = false;
@@ -469,7 +559,7 @@ impl FrameGen {
             let ingested = frame.is_some();
             if let Some(frame) = frame {
                 self.last_arrival = host_seconds();
-                self.ingest(r, &frame, shared, mode, timing)?;
+                self.ingest(r, &frame, shared, mode, timing, report)?;
                 report.real += 1;
             } else if let Some(t) = timing {
                 r.context.End(&self.timings[t].stamps[1]);
@@ -622,7 +712,7 @@ impl FrameGen {
     }
 
     /// A new real frame: upload, turn into RGB at source size (B), luma pyramid, stats, motion.
-    fn ingest(&mut self, r: &mut Renderer, frame: &Frame, shared: &VideoShared, mode: Mode, timing: Option<usize>) -> Result<()> {
+    fn ingest(&mut self, r: &mut Renderer, frame: &Frame, shared: &VideoShared, mode: Mode, timing: Option<usize>, report: &mut Report) -> Result<()> {
         let (w, h) = r.upload(frame)?;
         // GPU time from here: the CPU decode and the upload copy are today's work too.
         if let Some(t) = timing {
@@ -630,7 +720,7 @@ impl FrameGen {
         }
         let info = FrameInfo { width: w, height: h, layout: layout(frame.format.pixel_format), os_squeezed: false };
         if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
-            self.sized = Some(Sized::new(&self.device, w, h)?);
+            self.sized = Some(Sized::new(&self.device, w, h, self.scoring)?);
             self.reset();
         }
         self.info = Some(info);
@@ -658,13 +748,15 @@ impl FrameGen {
         };
         self.a = self.b;
         self.b = Some(Real { stamps: frame.stamps, smooth });
-        self.cur ^= 1;
-        let have_pair = self.a.is_some();
+        self.count += 1;
+        self.collect_score(&r.context, report);
 
         let settings = *lock(&shared.picture);
         let plan = picture::plan(info, &settings, (w as f64, h as f64));
         let sized = self.sized.as_ref().expect("made above");
-        let (cur, prev) = (self.cur, self.cur ^ 1);
+        let n = sized.n();
+        self.cur = (self.cur + 1) % n;
+        let (cur, prev, prev2) = (self.cur, (self.cur + n - 1) % n, (self.cur + n - 2) % n);
         let ctx = &r.context;
         // The normal video shader, at source size with no Fill mapping: colour only.
         let resolve = Plan {
@@ -678,35 +770,109 @@ impl FrameGen {
             ctx.CSSetConstantBuffers(2, Some(&[Some(self.cs.clone())]));
         }
         let lum = &sized.lum[cur];
+        let l0 = [lum[0].w as f32, lum[0].h as f32, 0.0, 0.0];
         self.dispatch(ctx, &self.luma_rgb, [lum[0].w as f32, lum[0].h as f32, w as f32, h as f32], [0.0; 4], [0.0; 4], &[(4, &sized.rgb[cur])], (0, &lum[0]), (lum[0].w.div_ceil(8), lum[0].h.div_ceil(8)))?;
         for k in 1..LEVELS {
             let size = [lum[k].w as f32, lum[k].h as f32, lum[k - 1].w as f32, lum[k - 1].h as f32];
             self.dispatch(ctx, &self.luma_down, size, [0.0; 4], [0.0; 4], &[(6, &lum[k - 1])], (0, &lum[k]), (lum[k].w.div_ceil(8), lum[k].h.div_ceil(8)))?;
         }
+        let top = LEVELS - 1;
+        let last_block = &sized.block[self.block_cur];
+
+        // Score first: it reads last pair's block field as history before this pair replaces it.
+        let mut scored = false;
+        if let Some(score) = sized.score.as_ref().filter(|_| self.count >= 3 && mode != Mode::Off) {
+            let (la, lb) = (&sized.lum[prev2], &sized.lum[cur]);
+            self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &score.global), (1, 1))?;
+            self.motion_field(ctx, sized, la, lb, None, &score.block_old, l0)?;
+            let history = self.history.then_some((last_block, 2.0));
+            self.motion_field(ctx, sized, la, lb, history, &score.block_new, l0)?;
+            self.dispatch(ctx, &self.select, [la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], &[(5, &la[0]), (6, &lb[0]), (7, &score.block_new)], (1, &score.dense), (la[0].w.div_ceil(8), la[0].h.div_ceil(8)))?;
+            unsafe {
+                ctx.ClearUnorderedAccessViewUint(&score.uav, &[0; 4]);
+                write(ctx, &self.cs, &[[0.0, 0.0, w as f32, h as f32], [0.0; 4], [0.0; 4], l0])?;
+                ctx.CSSetShader(&self.score_cs, None);
+                ctx.CSSetShaderResources(0, Some(&[Some(sized.rgb[prev2].srv.clone()), Some(sized.rgb[cur].srv.clone()), Some(score.dense.srv.clone()), Some(score.global.srv.clone())]));
+                ctx.CSSetShaderResources(10, Some(&[Some(sized.rgb[prev].srv.clone()), Some(score.block_old.srv.clone())]));
+                let uav = [Some(score.uav.clone())];
+                ctx.CSSetUnorderedAccessViews(3, 1, Some(uav.as_ptr()), None);
+                ctx.Dispatch(w.div_ceil(2).div_ceil(8), h.div_ceil(2).div_ceil(8), 1);
+                let none: [Option<ID3D11UnorderedAccessView>; 1] = [None];
+                ctx.CSSetUnorderedAccessViews(3, 1, Some(none.as_ptr()), None);
+                ctx.CSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None, None, None, None, None]));
+                let slot = score.next;
+                if !score.staging[slot].1 {
+                    ctx.CopyResource(&score.staging[slot].0, &score.buffer);
+                    scored = true;
+                }
+            }
+        }
+        if scored {
+            let score = self.sized.as_mut().and_then(|s| s.score.as_mut()).expect("checked");
+            score.staging[score.next].1 = true;
+            score.next = (score.next + 1) % score.staging.len();
+        }
+
+        let sized = self.sized.as_ref().expect("made above");
+        let ctx = &r.context;
         self.flow_valid = false;
-        if have_pair {
+        if self.count >= 2 {
             let (la, lb) = (&sized.lum[prev], &sized.lum[cur]);
-            let top = LEVELS - 1;
             self.dispatch(ctx, &self.global_cs, [1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], &[(5, &la[top]), (6, &lb[top])], (2, &self.global), (1, 1))?;
             if mode == Mode::Flow {
-                for k in (0..LEVELS).rev() {
-                    let coarsest = k == LEVELS - 1;
-                    let f = &sized.flow[k];
-                    let size = [f.w as f32, f.h as f32, lb[k].w as f32, lb[k].h as f32];
-                    let search = if coarsest { [8.0, 1.0, 0.0005, 0.9] } else { [2.0, 0.0, 0.002, 0.9] };
-                    let extra = [if k == 0 { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0];
-                    let mut inputs = vec![(5, &la[k]), (6, &lb[k])];
-                    if !coarsest {
-                        inputs.push((7, &sized.flow[k + 1]));
-                    }
-                    self.dispatch(ctx, &self.motion, size, search, extra, &inputs, (1, f), (f.w, f.h))?;
-                }
-                let f = &sized.flow_final;
-                self.dispatch(ctx, &self.median, [f.w as f32, f.h as f32, f.w as f32, f.h as f32], [0.0; 4], [0.0; 4], &[(7, &sized.flow[0])], (1, f), (f.w.div_ceil(8), f.h.div_ceil(8)))?;
+                let new_block = 1 - self.block_cur;
+                let history = self.history.then_some((&sized.block[self.block_cur], 1.0));
+                self.motion_field(ctx, sized, la, lb, history, &sized.block[new_block], l0)?;
+                self.dispatch(ctx, &self.select, [la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], &[(5, &la[0]), (6, &lb[0]), (7, &sized.block[new_block])], (1, &sized.dense), (la[0].w.div_ceil(8), la[0].h.div_ceil(8)))?;
+                self.block_cur = new_block;
+                self.history = true;
                 self.flow_valid = true;
             }
         }
+        if mode != Mode::Flow {
+            self.history = false;
+        }
         Ok(())
+    }
+
+    /// The block field from `la` to `lb`, coarse to fine, then the 3x3 median into `out`.
+    #[allow(clippy::too_many_arguments)]
+    fn motion_field(&self, ctx: &ID3D11DeviceContext, sized: &Sized, la: &[Tex; LEVELS], lb: &[Tex; LEVELS], history: Option<(&Tex, f32)>, out: &Tex, l0: [f32; 4]) -> Result<()> {
+        for k in (0..LEVELS).rev() {
+            let coarsest = k == LEVELS - 1;
+            let f = &sized.flow[k];
+            let size = [f.w as f32, f.h as f32, lb[k].w as f32, lb[k].h as f32];
+            let search = if coarsest { [8.0, 1.0, 0.0005, 0.9] } else { [2.0, 0.0, 0.002, 0.9] };
+            let extra = [if k == 0 { 1.0 } else { 0.0 }, history.map_or(0.0, |h| h.1), history.is_some() as u8 as f32, 0.0];
+            let mut inputs = vec![(5, &la[k]), (6, &lb[k])];
+            if !coarsest {
+                inputs.push((7, &sized.flow[k + 1]));
+            }
+            if let Some((h, _)) = history {
+                inputs.push((8, h));
+            }
+            self.dispatch_more(ctx, &self.motion, [size, search, extra, l0], &inputs, (1, f), (f.w, f.h))?;
+        }
+        self.dispatch(ctx, &self.median, [out.w as f32, out.h as f32, out.w as f32, out.h as f32], [0.0; 4], [0.0; 4], &[(7, &sized.flow[0])], (1, out), (out.w.div_ceil(8), out.h.div_ceil(8)))
+    }
+
+    /// Reads back finished scores (never waits).
+    fn collect_score(&mut self, ctx: &ID3D11DeviceContext, report: &mut Report) {
+        let Some(score) = self.sized.as_mut().and_then(|s| s.score.as_mut()) else { return };
+        for (buffer, pending) in score.staging.iter_mut().filter(|(_, p)| *p) {
+            unsafe {
+                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                if ctx.Map(&*buffer, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32, Some(&mut mapped)).is_err() {
+                    continue;
+                }
+                let v = std::slice::from_raw_parts(mapped.pData as *const u32, 9);
+                for (acc, x) in report.score.iter_mut().zip(v) {
+                    *acc += *x as u64;
+                }
+                ctx.Unmap(&*buffer, 0);
+                *pending = false;
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -721,7 +887,11 @@ impl FrameGen {
         output: (u32, &Tex),
         groups: (u32, u32),
     ) -> Result<()> {
-        write(ctx, &self.cs, &[size, search, extra])?;
+        self.dispatch_more(ctx, shader, [size, search, extra, [0.0; 4]], inputs, output, groups)
+    }
+
+    fn dispatch_more(&self, ctx: &ID3D11DeviceContext, shader: &ID3D11ComputeShader, params: [[f32; 4]; 4], inputs: &[(u32, &Tex)], output: (u32, &Tex), groups: (u32, u32)) -> Result<()> {
+        write(ctx, &self.cs, &params)?;
         unsafe {
             ctx.CSSetShader(shader, None);
             for &(slot, t) in inputs {
@@ -733,7 +903,7 @@ impl FrameGen {
             // Unbind, so the output can be read and the inputs written next.
             let none: [Option<ID3D11UnorderedAccessView>; 1] = [None];
             ctx.CSSetUnorderedAccessViews(output.0, 1, Some(none.as_ptr()), None);
-            ctx.CSSetShaderResources(4, Some(&[None, None, None, None]));
+            ctx.CSSetShaderResources(4, Some(&[None, None, None, None, None]));
         }
         Ok(())
     }
@@ -741,7 +911,7 @@ impl FrameGen {
     /// This refresh's picture, at `phase` between A and B, into the swap chain.
     fn draw(&self, ctx: &ID3D11DeviceContext, target: &ID3D11RenderTargetView, plan: &Plan, phase: f64, mode: Mode) -> Result<()> {
         let sized = self.sized.as_ref().expect("checked");
-        let (cur, prev) = (self.cur, self.cur ^ 1);
+        let (cur, prev) = (self.cur, (self.cur + sized.n() - 1) % sized.n());
         let a = if self.a.is_some() { &sized.rgb[prev] } else { &sized.rgb[cur] };
         let b = &sized.rgb[cur];
         let mode_code = if mode == Mode::Flow { 2.0 } else { 1.0 };
@@ -760,7 +930,7 @@ impl FrameGen {
             ctx.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             ctx.VSSetShader(&self.vs, None);
             ctx.PSSetShader(&self.ps, None);
-            let flow = if self.flow_valid { sized.flow_final.srv.clone() } else { sized.flow[0].srv.clone() };
+            let flow = sized.dense.srv.clone();
             ctx.PSSetShaderResources(0, Some(&[Some(a.srv.clone()), Some(b.srv.clone()), Some(flow), Some(self.global.srv.clone())]));
             ctx.PSSetConstantBuffers(0, Some(&[Some(self.params.clone()), Some(self.gen_cb.clone())]));
             ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
@@ -782,6 +952,19 @@ struct Report {
     ingest_ms: Vec<f64>,
     log: Option<std::fs::File>,
     started: Instant,
+    /// Held-out score sums: |error| x 1000 for repeat, Blend, first Flow, new Flow; the same four
+    /// as pixels > 20/255 off; samples.
+    score: [u64; 9],
+    score_logged: [u64; 9],
+}
+
+/// Mean error in 8-bit levels, and % of pixels more than 20/255 off, for the four variants.
+fn score_text(d: &[u64; 9]) -> Option<([f64; 4], [f64; 4])> {
+    let n = d[8] as f64;
+    if n == 0.0 {
+        return None;
+    }
+    Some((std::array::from_fn(|k| d[k] as f64 * 0.255 / n), std::array::from_fn(|k| d[4 + k] as f64 * 100.0 / n)))
 }
 
 fn mean(v: &[f64]) -> f64 {
@@ -794,11 +977,11 @@ impl Report {
             let new = !std::path::Path::new(&path).exists();
             let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
             if new {
-                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50");
+                let _ = writeln!(file, "t_s,mode,real_fps,shown_fps,generated_per_s,draw_ms,ingest_ms,per_generated_ms,gpu_busy_pct,hold_ms,capture_to_screen_p50,capture_to_screen_p99,share_p50,score_samples,err_repeat,err_blend,err_flow1,err_flow2,bad_repeat,bad_blend,bad_flow1,bad_flow2");
             }
             Some(file)
         });
-        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now() }
+        Self { since: Instant::now(), real: 0, shown: 0, generated: 0, draw_ms: Vec::new(), ingest_ms: Vec::new(), log, started: Instant::now(), score: [0; 9], score_logged: [0; 9] }
     }
 
     fn reset(&mut self) {
@@ -836,13 +1019,25 @@ impl Report {
                 if fg.show_vectors { " · vectors" } else { "" }
             )
         };
+        let mut row = row;
+        if let Some((err, bad)) = score_text(&self.score) {
+            row += &format!(
+                " · held-out error (8-bit levels, % > 20): repeat {:.2} ({:.1}%) · blend {:.2} ({:.1}%) · flow v1 {:.2} ({:.1}%) · flow v2 {:.2} ({:.1}%)",
+                err[0], bad[0], err[1], bad[1], err[2], bad[2], err[3], bad[3]
+            );
+        }
         *lock(&crate::video::PROTO_FG) = row;
+        let delta: [u64; 9] = std::array::from_fn(|k| self.score[k] - self.score_logged[k]);
+        self.score_logged = self.score;
+        let (err, bad) = score_text(&delta).unwrap_or_default();
         if let Some(log) = self.log.as_mut() {
             let _ = writeln!(
                 log,
-                "{:.1},{},{real:.2},{shown:.2},{generated:.2},{draw:.4},{ingest:.4},{per_generated:.4},{busy:.3},{hold:.2},{c50:.2},{c99:.2},{share:.2}",
+                "{:.1},{},{real:.2},{shown:.2},{generated:.2},{draw:.4},{ingest:.4},{per_generated:.4},{busy:.3},{hold:.2},{c50:.2},{c99:.2},{share:.2},{},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},{:.2}",
                 self.started.elapsed().as_secs_f64(),
-                mode.name()
+                mode.name(),
+                delta[8],
+                err[0], err[1], err[2], err[3], bad[0], bad[1], bad[2], bad[3]
             );
         }
         self.reset();
