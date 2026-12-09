@@ -15,6 +15,18 @@ The specific capture card (the user's Onten card) that xReveal is tested against
 The resolution, frame rate and pixel encoding that xReveal asks the Source to deliver.
 _Avoid_: mode, quality
 
+**Game frame rate**
+How often the picture really changes: the rate the game itself draws at. It can be lower than the Video format's frame rate: a 30 fps game captured at 1080p50 has a Game frame rate of 30, and the other captures are Repeated frames.
+_Avoid_: content rate, real fps, source fps
+
+**Frame generation**
+A Display setting that draws in-between frames from the game's own frames, so motion fills the monitor's refresh (a 30 fps game shown at 180 fps on a 180 Hz screen). Off by default. It adds about one game frame of lag, and the sound is delayed to match. It does nothing when the Game frame rate already meets the refresh.
+_Avoid_: interpolation (alone), motion smoothing, LSFG, frame doubling
+
+**Repeated frame**
+A captured frame that shows the same game picture as the one before it, because the game draws fewer frames than the Source delivers. It is not a Hiccup.
+_Avoid_: duplicate, dropped frame
+
 **Buffering**
 A Source setting that holds back the newest frames to even out uneven delivery from the card: Off (always show the newest frame, the default), 1 frame or 2 frames. Each frame held back adds that much input lag.
 _Avoid_: queue, latency mode
@@ -121,4 +133,5 @@ _Avoid_: auto-update, new version (alone)
 
 - "Profile" was first used for a saved setup. Resolved as **Remembered setup**: there is one, and named profiles are out of scope.
 - "Welcome screen" and "Card-not-found picker" named the first-launch and missing-card pickers. Both were dropped in [#83](https://github.com/pwn233/xReveal/issues/83): what shows now is the **Access screen** (macOS) and the **No-input screen**.
+- "Real fps" in the performance box counts captured frames, which include Repeated frames. While Frame generation is On, the box shows the **Game frame rate** instead (Game frame rate → shown fps).
 - "Scale ratio" was used for the on-screen shape. Resolved as **Target ratio**. How the picture is fitted into it is a separate term: **Fill mode**.
