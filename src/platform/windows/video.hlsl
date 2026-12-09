@@ -191,8 +191,10 @@ float4 ps_blend(VertexOut i) : SV_Target {
     conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE) * unexplained;
     // A patch that didn't change (HUD, text over a moving world): no warp. Judged on the 3x3
     // half-res patch around it, not the pixel alone: on a moving texture a single pixel's luma
-    // often matches by chance, and those islands of no warp tore the picture.
-    float still = 1.0 - saturate((f.w - 0.012) / 0.03);
+    // often matches by chance, and those islands of no warp tore the picture. And only where
+    // standing still explains it better than the motion does: a flat wall matches itself in
+    // place too, and leaving it unwarped in a fast pan cut holes in what moved over it.
+    float still = (1.0 - saturate((f.w - 0.012) / 0.03)) * saturate((f.z - f.w) / 0.02);
     // Where the field breaks (an object's edge moving against its background), the vectors
     // around a pixel disagree and any one of them tears the edge: cross-fade there instead.
     float2 step = 6.0 * 2.0 / sizes.xy;

@@ -1,10 +1,10 @@
 // Frame generation's motion pre-pass (docs/spec/v1.md §3.4, ADR 0003; method from #258). Runs once
 // per new game frame, in compute, into xReveal-owned textures:
 //
-// 1. A half-res luma pyramid (4 levels) straight from the frame's own upload planes.
+// 1. A half-res luma pyramid (5 levels) straight from the frame's own upload planes.
 // 2. A block-matching motion field (8x8 blocks, coarse to fine, two-way: A at x - v/2 against B at
 //    x + v/2), with the last pair's field as a candidate.
-// 3. A 5x5 median of the finest field.
+// 3. A 3x3 median of the finest field.
 // 4. Per half-res pixel, the smoothed block vector, its match cost and the in-place change.
 // 5. Global stats for the guards: mean A, mean B, mean |A - B| on the coarsest level and the mean
 //    block residual at the best vectors.
@@ -205,32 +205,31 @@ void cs_motion(uint3 gid : SV_GroupID, uint tid : SV_GroupIndex) {
     }
 }
 
-// 5x5 median of the finest field (per component), from `parent`: a wrong vector over a few
-// blocks is outvoted by its neighbours.
-float median25(float v[25]) {
-    [unroll] for (int i = 0; i < 13; i++) {
-        [unroll] for (int j = i + 1; j < 25; j++) {
+// 3x3 median of the finest field (per component), from `parent`.
+float median9(float v[9]) {
+    [unroll] for (int i = 0; i < 5; i++) {
+        [unroll] for (int j = i + 1; j < 9; j++) {
             float lo = min(v[i], v[j]), hi = max(v[i], v[j]);
             v[i] = lo; v[j] = hi;
         }
     }
-    return v[12];
+    return v[4];
 }
 
 [numthreads(8, 8, 1)]
 void cs_median(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= uint2(cs_size.xy))) return;
     int2 m = int2(cs_size.xy) - 1;
-    float xs[25], ys[25], ss[25];
+    float xs[9], ys[9], ss[9];
     int k = 0;
-    [unroll] for (int j = -2; j <= 2; j++) {
-        [unroll] for (int i = -2; i <= 2; i++) {
+    [unroll] for (int j = -1; j <= 1; j++) {
+        [unroll] for (int i = -1; i <= 1; i++) {
             float4 f = parent.Load(int3(clamp(int2(id.xy) + int2(i, j), int2(0, 0), m), 0));
             xs[k] = f.x; ys[k] = f.y; ss[k] = f.z;
             k++;
         }
     }
-    out_flow[id.xy] = float4(median25(xs), median25(ys), median25(ss), 0.0);
+    out_flow[id.xy] = float4(median9(xs), median9(ys), median9(ss), 0.0);
 }
 
 // Mean |A(x - v/2) - B(x + v/2)| over the 3x3 texels around x (UV), at half res.
