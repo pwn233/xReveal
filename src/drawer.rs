@@ -799,7 +799,7 @@ impl SettingsDrawer {
     fn frame_generation_target(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = theme::palette();
         let target = self.model.frame_generation_target;
-        let which = chips(
+        let which = even_chips(
             "frame-generation-target",
             &["Your refresh", "Custom"],
             target.is_some() as usize,
@@ -816,15 +816,8 @@ impl SettingsDrawer {
             .flex_col()
             .gap_2()
             .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Target"))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(which)
-                    .when(target.is_some(), |d| d.child(div().w(px(112.)).child(NumberInput::new(&self.target_input).suffix(div().text_xs().child("fps"))))),
-            )
+            .child(which)
+            .when(target.is_some(), |d| d.child(div().w_full().child(NumberInput::new(&self.target_input).suffix(div().text_xs().text_color(pal.muted).child("fps")))))
             .child(hint(hints::FRAME_GENERATION_TARGET))
             .children(warning.map(warn))
             .into_any_element()
@@ -1530,9 +1523,19 @@ fn ease_in(group: &'static str, index: usize, chosen: bool) -> (ElementId, Anima
 /// Three or fewer short labels share the row in equal widths; otherwise (more of them, or a long
 /// one such as a monitor's name) they wrap, each as wide as its label.
 fn chips(id: &'static str, labels: &[&str], selected: usize, on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Div {
+    let even = labels.len() <= 3 && labels.iter().all(|l| l.chars().count() <= SHORT_CHIP);
+    chip_row(id, labels, selected, even, on_pick)
+}
+
+/// Chips that share the row evenly whatever their labels: two that fit side by side.
+#[cfg(not(target_os = "macos"))]
+fn even_chips(id: &'static str, labels: &[&str], selected: usize, on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Div {
+    chip_row(id, labels, selected, true, on_pick)
+}
+
+fn chip_row(id: &'static str, labels: &[&str], selected: usize, even: bool, on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Div {
     let pal = theme::palette();
     let on_pick = std::rc::Rc::new(on_pick);
-    let even = labels.len() <= 3 && labels.iter().all(|l| l.chars().count() <= SHORT_CHIP);
     div().w_full().flex().when(!even, |d| d.flex_wrap()).gap(px(6.)).children(labels.iter().enumerate().map(|(i, label)| {
         let chosen = i == selected;
         let on_pick = on_pick.clone();
