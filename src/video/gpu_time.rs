@@ -14,6 +14,8 @@ pub struct GpuTime {
     first: Option<Instant>,
     /// Each completed frame's GPU time, newest last, as far back as the window.
     frames: VecDeque<(Instant, Duration)>,
+    /// Where the GPU time counted so far ends, on the GPU's clock (seconds).
+    counted_to: f64,
 }
 
 impl GpuTime {
@@ -24,6 +26,19 @@ impl GpuTime {
         self.frames.push_back((now, busy));
         while self.frames.front().is_some_and(|(at, _)| now.duration_since(*at) > WINDOW) {
             self.frames.pop_front();
+        }
+    }
+
+    /// A command buffer that ran on the GPU from `start` to `end` (seconds on the GPU's clock),
+    /// completed at `now`. Only the part after the time already counted is added: with Frame
+    /// generation several command buffers are in flight, and their spans overlap (adding each in
+    /// full read 120% busy, #265).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code, reason = "only macOS's render loop times its frames (#218)"))]
+    pub fn span(&mut self, now: Instant, start: f64, end: f64) {
+        let from = start.max(self.counted_to);
+        if end > from {
+            self.counted_to = end;
+            self.add(now, Duration::from_secs_f64(end - from));
         }
     }
 
@@ -41,6 +56,18 @@ impl GpuTime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlapping_command_buffers_count_once() {
+        let mut time = GpuTime::default();
+        let now = Instant::now();
+        time.span(now, 0.000, 0.004);
+        time.span(now, 0.002, 0.006);
+        time.span(now, 0.010, 0.012);
+        time.span(now, 0.009, 0.011);
+        let busy: Duration = time.frames.iter().map(|(_, busy)| *busy).sum();
+        assert!((busy.as_secs_f64() - 0.008).abs() < 1e-9, "{busy:?}");
+    }
 
     const FRAME: Duration = Duration::from_millis(20);
 

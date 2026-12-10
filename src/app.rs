@@ -786,10 +786,9 @@ impl XReveal {
         }
     }
 
-    /// Hands the Frame generation setting to the video thread (#265). Windows only for now: the
-    /// Mac port follows once it's measured on the M3, and the row is hidden there.
+    /// Hands the Frame generation setting to the video thread (#265).
     fn apply_frame_generation(&mut self) {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
             video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target);
         }
@@ -798,6 +797,10 @@ impl XReveal {
     /// Twice a second: Frame generation's sound delay follows its lock (it changes only when the
     /// cadence locks again), and its hint line follows what it's doing while the drawer shows.
     fn follow_frame_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        if let Some(video) = &self.video {
+            video.follow_screen();
+        }
         let state = self.frame_generation_state();
         let buffering = self.store.setup.delay.buffering_frames.min(2) as f64 * self.capture_interval();
         self.sound.set_frame_generation_ms(state.sound_delay_ms(buffering), &self.store.setup);
@@ -809,7 +812,7 @@ impl XReveal {
     }
 
     fn frame_generation_refresh(&self) -> Option<f64> {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
             return video.frame_generation_refresh();
         }
@@ -817,7 +820,7 @@ impl XReveal {
     }
 
     fn frame_generation_state(&self) -> crate::video::framegen::State {
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
             return video.frame_generation();
         }
@@ -1010,6 +1013,7 @@ impl XReveal {
             frame_generation: setup.frame_generation,
             frame_generation_target: setup.frame_generation_target,
             frame_generation_refresh: self.frame_generation_refresh(),
+            frame_generation_available: crate::platform::frame_generation_supported(),
             frame_generation_state: self.frame_generation_state(),
             check_updates: setup.updates.check,
             update: setup.updates.offer(crate::whats_new::VERSION).map(|v| (v.to_owned(), setup.updates.notes.clone())),

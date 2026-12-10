@@ -296,3 +296,11 @@ pub fn find_crash_report(pid: u32, started: u64) -> Option<crate::crash::OsRepor
         None
     }
 }
+
+/// Whether this OS can run Frame generation (#265): macOS needs 14 for its display link.
+pub fn frame_generation_supported() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::frame_generation_supported();
+    #[cfg(not(target_os = "macos"))]
+    true
+}

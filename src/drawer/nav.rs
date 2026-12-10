@@ -207,9 +207,8 @@ impl SettingsDrawer {
                     } }));
                     s += 1;
                 }
-                // Hidden on macOS until the Mac port (#265).
-                #[cfg(not(target_os = "macos"))]
-                {
+                // Not before macOS 14, which Frame generation's display link needs (#265).
+                if self.model.frame_generation_available {
                     rows.push(row("Frame generation", s, Nav::Choice { len: 2, at: (!self.model.frame_generation) as usize, pick: |this, i, _, cx| this.set_frame_generation(i == 0, cx) }));
                     // The Target is part of the Frame generation setting, in the same section.
                     if self.model.frame_generation {

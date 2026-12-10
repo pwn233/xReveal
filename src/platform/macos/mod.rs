@@ -44,6 +44,8 @@ pub struct VideoPipeline {
     video_thread: Option<JoinHandle<()>>,
     /// The video layer, to keep its pixel density in step with the window's screen.
     layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
+    /// GPUI's view, to ask AppKit about the window's screen and whether it's minimised (#265).
+    view: objc2::rc::Retained<objc2_app_kit::NSView>,
 }
 
 impl VideoPipeline {
@@ -56,6 +58,9 @@ impl VideoPipeline {
         };
         let target = surface::attach_below(appkit.ns_view)?;
         let layer = target.layer.clone();
+        // SAFETY: GPUI's raw window handle on macOS is a valid NSView for the window's lifetime;
+        // retaining it keeps it so.
+        let view = unsafe { objc2::rc::Retained::retain(appkit.ns_view.as_ptr().cast::<objc2_app_kit::NSView>()) }.ok_or("GPUI has no view")?;
 
         let slot = Arc::new(FrameSlot::new());
         let shared = Arc::new(VideoShared::default());
@@ -78,6 +83,7 @@ impl VideoPipeline {
             shared,
             video_thread: Some(video_thread),
             layer,
+            view,
         };
         if show {
             pipeline.show_launch(remembered);
@@ -215,6 +221,42 @@ impl VideoPipeline {
         }
     }
 
+    /// Hands Frame generation's setting to the video thread (#265). Display links need macOS 14:
+    /// before it, it stays Off (and its row is hidden).
+    pub fn set_frame_generation(&self, on: bool, target: Option<u32>) {
+        let on = on && frame_generation_supported();
+        let mut shared = lock(&self.shared.framegen);
+        shared.on = on;
+        shared.target = target.map(f64::from);
+    }
+
+    /// The refresh rate Frame generation last saw, once it has run.
+    pub fn frame_generation_refresh(&self) -> Option<f64> {
+        Some(lock(&self.shared.framegen).refresh_hz).filter(|hz| *hz > 0.0)
+    }
+
+    /// What Frame generation is doing (Off while it's off).
+    pub fn frame_generation(&self) -> crate::video::framegen::State {
+        let shared = *lock(&self.shared.framegen);
+        if shared.on { shared.state } else { crate::video::framegen::State::Off }
+    }
+
+    /// Tells the video thread the window's screen's highest refresh, and whether it's minimised or in
+    /// Fullscreen:
+    /// AppKit is asked on the main thread only (#265).
+    pub fn follow_screen(&self) {
+        let window = self.view.window();
+        let minimised = window.as_ref().is_some_and(|w| w.isMiniaturized());
+        let fullscreen = window.as_ref().is_some_and(|w| w.styleMask().contains(objc2_app_kit::NSWindowStyleMask::FullScreen));
+        let screen_hz = window.and_then(|w| w.screen()).map_or(0.0, |s| s.maximumFramesPerSecond() as f64);
+        let mut shared = lock(&self.shared.framegen);
+        shared.minimised = minimised;
+        shared.fullscreen = fullscreen;
+        if screen_hz > 0.0 {
+            shared.screen_hz = screen_hz;
+        }
+    }
+
     /// The video surface is under GPUI's view here, so GPUI's screens already cover it.
     pub fn set_surface_visible(&self, _visible: bool) {}
 
@@ -290,4 +332,9 @@ impl Drop for VideoPipeline {
             let _ = thread.join();
         }
     }
+}
+
+/// Frame generation needs macOS 14, for its display link (#265).
+pub fn frame_generation_supported() -> bool {
+    render::generate::supported()
 }

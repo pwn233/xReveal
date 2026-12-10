@@ -33,9 +33,12 @@ use crate::video::picture::{self, FrameInfo, Layout, Plan, ShaderParams};
 use crate::video::{VideoShared, lock, timing};
 use crate::video::slot::FrameSlot;
 
+// Frame generation's GPU half (docs/spec/v1.md §3.4; ADR 0003) and its loop on the video thread
+// (§3.3; #265).
 #[path = "framegen.rs"]
-#[allow(dead_code, reason = "wired into the video loop next (#265)")]
 mod framegen;
+#[path = "generate.rs"]
+pub mod generate;
 
 const SHADER: &str = include_str!("video.metal");
 
@@ -48,7 +51,8 @@ const YUY2: u32 = u32::from_be_bytes(*b"yuvs");
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
-/// Runs until the slot is closed.
+/// Runs until the slot is closed. While Frame generation is On it runs [`generate::run`], and
+/// today's frame-driven loop otherwise.
 pub fn run(target: RenderTarget, slot: &FrameSlot<PixelBuffer>, shared: Arc<VideoShared>) {
     let mut renderer = match Renderer::new(target, shared.clone()) {
         Ok(renderer) => renderer,
@@ -57,30 +61,76 @@ pub fn run(target: RenderTarget, slot: &FrameSlot<PixelBuffer>, shared: Arc<Vide
             return;
         }
     };
+    // Frame generation's shaders: made the first time it turns on, and kept (they're not textures).
+    let mut shaders: Option<framegen::Shaders> = None;
+    let mut failed = !generate::supported();
+    let wanted = |shared: &VideoShared| lock(&shared.framegen).on;
+    loop {
+        let setting = wanted(&shared);
+        if setting && !failed && shaders.is_none() {
+            match framegen::Shaders::new(&renderer.target.device, &renderer.pass) {
+                Ok(made) => shaders = Some(made),
+                Err(error) => {
+                    crate::log::error("video", format!("Frame generation's shaders: {error}"));
+                    failed = true;
+                }
+            }
+        }
+        let Some(ready) = shaders.as_ref().filter(|_| setting && !failed) else {
+            lock(&shared.framegen).state = crate::video::framegen::State::Off;
+            // Off: today's path exactly, until the setting changes.
+            if off(&mut renderer, slot, &shared, || wanted(&shared) != setting) == timing::Ended::Closed {
+                return;
+            }
+            continue;
+        };
+        match generate::run(&mut renderer, slot, &shared, ready) {
+            Ok(generate::Ended::Closed) => return,
+            Ok(generate::Ended::Off) => {}
+            Err(error) => {
+                crate::log::error("video", format!("Frame generation stopped: {error}"));
+                failed = true;
+            }
+        }
+        lock(&shared.framegen).state = crate::video::framegen::State::Off;
+    }
+}
+
+/// Today's loop: each frame drawn and presented on arrival, through the delay stage, until `stop`.
+fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<VideoShared>, stop: impl Fn() -> bool) -> timing::Ended {
     let mut in_flight: Option<InFlight> = None;
     let mut reported = false;
-    timing::run_video_loop(slot, &shared.delay, &shared.stats, || CACurrentMediaTime(), |frame| {
-        autoreleasepool(|_| match renderer.draw(frame) {
-            Ok(Some(next)) => {
-                crate::video::mark_first_present();
-                // Keep the previous frame's buffers alive until the GPU is done with them.
-                if let Some(previous) = in_flight.replace(next) {
-                    previous.command_buffer.waitUntilCompleted();
-                    record_gpu_time(&shared, &previous.command_buffer);
+    let ended = timing::run_video_loop_until(
+        slot,
+        &shared.delay,
+        &shared.stats,
+        || CACurrentMediaTime(),
+        |frame| {
+            autoreleasepool(|_| match renderer.draw(frame) {
+                Ok(Some(next)) => {
+                    crate::video::mark_first_present();
+                    // Keep the previous frame's buffers alive until the GPU is done with them.
+                    if let Some(previous) = in_flight.replace(next) {
+                        previous.command_buffer.waitUntilCompleted();
+                        record_gpu_time(shared, &previous.command_buffer);
+                    }
                 }
-            }
-            Ok(None) => {}
-            Err(error) => {
-                if !reported {
-                    eprintln!("video: {error}");
-                    reported = true;
+                Ok(None) => {}
+                Err(error) => {
+                    if !reported {
+                        eprintln!("video: {error}");
+                        reported = true;
+                    }
                 }
-            }
-        })
-    });
+            })
+        },
+        stop,
+    );
     if let Some(last) = in_flight {
         last.command_buffer.waitUntilCompleted();
+        record_gpu_time(shared, &last.command_buffer);
     }
+    ended
 }
 
 /// The compiled video shader, ready to draw a planned frame into any BGRA8 texture.
@@ -156,9 +206,9 @@ const MAX_SURFACES: usize = 16;
 /// Adds a completed frame's GPU time to the video pass's total (#218): what a Metal System Trace
 /// shows for it, unlike macOS's per-process counter (#200).
 fn record_gpu_time(shared: &VideoShared, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
-    let busy = command_buffer.GPUEndTime() - command_buffer.GPUStartTime();
-    if busy.is_finite() && busy > 0.0 {
-        lock(&shared.gpu).add(std::time::Instant::now(), std::time::Duration::from_secs_f64(busy));
+    let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
+    if start.is_finite() && end.is_finite() && end > start {
+        lock(&shared.gpu).span(std::time::Instant::now(), start, end);
     }
 }
 
@@ -177,38 +227,12 @@ impl Renderer {
     /// Draws one frame and presents it. `Ok(None)` when there is nothing to draw into yet.
     fn draw(&mut self, frame: PixelBuffer) -> Result<Option<InFlight>, String> {
         let image = &*frame.image;
-        let (info, textures) = match CVPixelBufferGetPixelFormatType(image) {
-            format @ (NV12_VIDEO_RANGE | NV12_FULL_RANGE) => {
-                let textures = self.textures(image, &[(0, MTLPixelFormat::R8Unorm, 1), (1, MTLPixelFormat::RG8Unorm, 1)])?;
-                let size = (CVPixelBufferGetWidthOfPlane(image, 0) as u32, CVPixelBufferGetHeightOfPlane(image, 0) as u32);
-                let info = FrameInfo { width: size.0, height: size.1, layout: Layout::Nv12, os_squeezed: format == NV12_VIDEO_RANGE };
-                (info, textures)
-            }
-            YUY2 if !CVPixelBufferIsPlanar(image) => {
-                let width = objc2_core_video::CVPixelBufferGetWidth(image) as u32;
-                let height = objc2_core_video::CVPixelBufferGetHeight(image) as u32;
-                let textures = self.textures(image, &[(0, MTLPixelFormat::RGBA8Unorm, 2)])?;
-                (FrameInfo { width, height, layout: Layout::Yuy2, os_squeezed: false }, textures)
-            }
-            other => return Err(format!("pixel format {} isn't drawn yet", fourcc(other))),
-        };
-        // A few luma samples, to notice a picture that stays one flat colour (#108).
-        let step = if matches!(info.layout, Layout::Yuy2) { 2 } else { 1 };
-        if let Some(samples) = luma_samples(image, (info.width as usize, info.height as usize), step) {
-            lock(&self.shared.flat).observe(&samples, std::time::Instant::now());
-        }
-
-        let layer = &self.target.layer;
-        let bounds = layer.bounds();
-        let scale = layer.contentsScale();
-        let size = CGSize { width: (bounds.size.width * scale).round(), height: (bounds.size.height * scale).round() };
-        if size.width < 1.0 || size.height < 1.0 {
+        let (info, textures) = self.wrap(image)?;
+        self.observe_flat(image, info);
+        let Some(size) = self.follow_size() else {
             return Ok(None);
-        }
-        if layer.drawableSize() != size {
-            layer.setDrawableSize(size);
-        }
-        let Some(drawable) = layer.nextDrawable() else {
+        };
+        let Some(drawable) = self.target.layer.nextDrawable() else {
             return Ok(None);
         };
 
@@ -228,6 +252,48 @@ impl Renderer {
         command_buffer.commit();
 
         Ok(Some(InFlight { command_buffer, _frame: frame }))
+    }
+
+    /// The frame's planes as Metal textures, and what the shader needs to know about them.
+    fn wrap(&mut self, image: &CVPixelBuffer) -> Result<(FrameInfo, Vec<Texture>), String> {
+        match CVPixelBufferGetPixelFormatType(image) {
+            format @ (NV12_VIDEO_RANGE | NV12_FULL_RANGE) => {
+                let textures = self.textures(image, &[(0, MTLPixelFormat::R8Unorm, 1), (1, MTLPixelFormat::RG8Unorm, 1)])?;
+                let size = (CVPixelBufferGetWidthOfPlane(image, 0) as u32, CVPixelBufferGetHeightOfPlane(image, 0) as u32);
+                let info = FrameInfo { width: size.0, height: size.1, layout: Layout::Nv12, os_squeezed: format == NV12_VIDEO_RANGE };
+                Ok((info, textures))
+            }
+            YUY2 if !CVPixelBufferIsPlanar(image) => {
+                let width = objc2_core_video::CVPixelBufferGetWidth(image) as u32;
+                let height = objc2_core_video::CVPixelBufferGetHeight(image) as u32;
+                let textures = self.textures(image, &[(0, MTLPixelFormat::RGBA8Unorm, 2)])?;
+                Ok((FrameInfo { width, height, layout: Layout::Yuy2, os_squeezed: false }, textures))
+            }
+            other => Err(format!("pixel format {} isn't drawn yet", fourcc(other))),
+        }
+    }
+
+    /// A few luma samples, to notice a picture that stays one flat colour (#108).
+    fn observe_flat(&self, image: &CVPixelBuffer, info: FrameInfo) {
+        let size = (info.width as usize, info.height as usize);
+        if let Some(samples) = with_luma(image, size, luma_step(info.layout), |luma| flat::luma_grid(size.0, size.1, luma)) {
+            lock(&self.shared.flat).observe(&samples, std::time::Instant::now());
+        }
+    }
+
+    /// Keeps the layer's drawables the size of its bounds in pixels; `None` while it has no area.
+    fn follow_size(&self) -> Option<CGSize> {
+        let layer = &self.target.layer;
+        let bounds = layer.bounds();
+        let scale = layer.contentsScale();
+        let size = CGSize { width: (bounds.size.width * scale).round(), height: (bounds.size.height * scale).round() };
+        if size.width < 1.0 || size.height < 1.0 {
+            return None;
+        }
+        if layer.drawableSize() != size {
+            layer.setDrawableSize(size);
+        }
+        Some(size)
     }
 
     /// The frame's planes as Metal textures, without copying: `planes` lists each plane's index,
@@ -265,10 +331,16 @@ impl Renderer {
     }
 }
 
-/// The [`flat::luma_grid`] samples of a `width`×`height` frame, read from its first plane, where
-/// neighbouring luma values sit `step` bytes apart: 1 for NV12, 2 for YUY2 (Y0 Cb Y1 Cr). The
-/// buffer is only locked for reading, which doesn't copy it.
-fn luma_samples(image: &CVPixelBuffer, (width, height): (usize, usize), step: usize) -> Option<Vec<u8>> {
+/// How far apart neighbouring luma values sit in the first plane: 1 byte for NV12, 2 for YUY2
+/// (Y0 Cb Y1 Cr).
+fn luma_step(layout: Layout) -> usize {
+    if matches!(layout, Layout::Yuy2) { 2 } else { 1 }
+}
+
+/// Calls `f` with a reader of a `width`×`height` frame's luma, `luma(x, y)`, from its first plane,
+/// where neighbouring luma values sit `step` bytes apart (see [`luma_step`]). The buffer is only
+/// locked for reading, which doesn't copy it.
+fn with_luma<R>(image: &CVPixelBuffer, (width, height): (usize, usize), step: usize, f: impl FnOnce(&dyn Fn(usize, usize) -> u8) -> R) -> Option<R> {
     let read_only = CVPixelBufferLockFlags::ReadOnly;
     if unsafe { CVPixelBufferLockBaseAddress(image, read_only) } != kCVReturnSuccess {
         return None;
@@ -278,13 +350,13 @@ fn luma_samples(image: &CVPixelBuffer, (width, height): (usize, usize), step: us
     } else {
         (CVPixelBufferGetBaseAddress(image), CVPixelBufferGetBytesPerRow(image))
     };
-    let samples = (!base.is_null() && row >= width * step).then(|| {
+    let result = (!base.is_null() && row >= width * step).then(|| {
         // SAFETY: while the buffer is locked its first plane is `row` bytes for each of its `height` rows.
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, row * height) };
-        flat::luma_grid(width, height, |x, y| bytes[y * row + x * step])
+        f(&|x, y| bytes[y * row + x * step])
     });
     unsafe { CVPixelBufferUnlockBaseAddress(image, read_only) };
-    samples
+    result
 }
 
 #[cfg(test)]

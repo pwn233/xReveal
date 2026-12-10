@@ -25,13 +25,11 @@ pub struct VideoShared {
     /// The video pass's own GPU time (#218; macOS only for now).
     pub gpu: Mutex<gpu_time::GpuTime>,
     /// Frame generation (#265): whether it's wanted, and what the video thread is doing with it.
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub framegen: Mutex<FrameGenShared>,
 }
 
 /// Frame generation between the UI and the video thread.
 #[derive(Clone, Copy, Debug, Default)]
-#[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
 pub struct FrameGenShared {
     /// The setting (the UI writes it).
     pub on: bool,
@@ -42,6 +40,16 @@ pub struct FrameGenShared {
     pub refresh_hz: f64,
     /// What the video thread is doing (it writes it).
     pub state: framegen::State,
+    /// The highest refresh of the window's screen (the UI writes it on macOS, where AppKit is
+    /// only asked on the main thread; 0 until known).
+    #[cfg(target_os = "macos")]
+    pub screen_hz: f64,
+    /// The window is minimised (the UI writes it on macOS): generation pauses.
+    #[cfg(target_os = "macos")]
+    pub minimised: bool,
+    /// The window is in Fullscreen (the UI writes it on macOS): generating takes a third drawable.
+    #[cfg(target_os = "macos")]
+    pub fullscreen: bool,
 }
 
 /// Locks a mutex, ignoring poisoning (a panicked holder can't leave these in a broken state).
