@@ -1,17 +1,16 @@
 //! Frame generation on Windows (docs/spec/v1.md §3.3, §3.4; ADR 0003; #265). The video thread runs
 //! here while the setting is On, and goes back to today's frame-driven loop when it's Off.
 //!
-//! - **Before the cadence locks, or with nothing to add** (or while minimised): frames show as with
-//!   it Off, on arrival through the same delay stage, while every capture is judged new or repeated
-//!   and the cadence watched.
+//! The timing (the cadence, the hold, what each refresh takes in and its phase) is shared with macOS
+//! in `video::framegen::schedule`; this is the GPU side around it.
+//!
 //! - **Locked:** the waitable swap chain wakes once per refresh. Each wake takes the newest capture
-//!   without blocking; a new game frame waits (as the capture's own sample) until the refresh's
-//!   moment reaches the frame before it, then is uploaded and gets the motion pre-pass
-//!   (`framegen.hlsl`). Every refresh draws the video pass's blend mode (`video.hlsl`, `ps_blend`)
-//!   at its own phase between A and B and presents with `Present(1)`.
+//!   without blocking; a new game frame is uploaded into planes of its own (so the capture's sample
+//!   goes back to the card at once) and waits until the refresh's moment reaches the frame before
+//!   it, then gets the motion pre-pass (`framegen.hlsl`). Every refresh draws the video pass's blend
+//!   mode (`video.hlsl`, `ps_blend`) at its own phase between A and B and presents with `Present(1)`.
 //! - **History in the source's own planes:** B is the renderer's upload planes, A the set before;
 //!   each new game frame rotates them, so nothing is copied.
-//! - Each real frame is timed to when its own moment is on screen, so the lag counts the hold.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -28,20 +27,17 @@ use windows::core::{PCWSTR, Result, s};
 
 use super::super::media::{Frame, PixelFormat, host_seconds};
 use super::{Planes, Renderer, VideoPass, compile, compile_source, layout};
-use crate::video::framegen::{self as rules, Cadence, GameClock, Hold, State};
+use crate::video::framegen::schedule::{Capture, FormatKey, Schedule, Waiting};
+use crate::video::framegen::{self as rules, State};
 use crate::video::picture::{self, FrameInfo, Layout, Plan};
 use crate::video::slot::{FrameSlot, Taken};
-use crate::video::timing::{PictureDelay, Stamps};
+use crate::video::timing::Stamps;
 use crate::video::{VideoShared, lock};
 
 const SHADER: &str = include_str!("framegen.hlsl");
 /// The pyramid's levels. Five, so the coarsest search (±8 texels at 1/32 size, ±256 px of the
 /// source) covers a fast camera spin; with four it locked onto a repeating pattern instead (#265).
 const LEVELS: usize = 5;
-/// No capture for this long is No signal, or the card going: the last real frame stays.
-const QUIET: f64 = 0.25;
-/// How many new frames' lags the hold is set from (about 2.5 s at 30).
-const LAGS: usize = 75;
 
 /// Why [`run`] returned.
 pub(super) enum Ended {
@@ -207,21 +203,6 @@ impl Sized {
     }
 }
 
-/// A new game frame: its stamps and its moment on the game's own clock.
-#[derive(Clone, Copy)]
-struct Real {
-    stamps: Stamps,
-    moment: f64,
-}
-
-/// A new game frame uploaded on arrival (so the capture's sample goes back to the card at once),
-/// waiting for its turn as B.
-struct Waiting {
-    planes: Planes,
-    info: FrameInfo,
-    real: Real,
-}
-
 /// The monitor's refresh, looked up again every second (a new monitor or mode only retargets).
 struct Refresh {
     hz: f64,
@@ -237,10 +218,6 @@ impl Refresh {
         if let Some(hz) = refresh_rate(r) {
             self.hz = hz;
         }
-    }
-
-    fn period(&self) -> f64 {
-        1.0 / self.hz.max(1.0)
     }
 }
 
@@ -269,48 +246,16 @@ struct Generator<'s> {
     sized: Option<Sized>,
     /// A's upload planes; B's are the renderer's own.
     a_planes: Option<Planes>,
-    /// The Video format the history and the cadence are for.
-    format: Option<(PixelFormat, u32, u32, u64)>,
-    cadence: Cadence,
-    clock: GameClock,
-    /// The last new frame's luma grid, for the repeat test.
-    grid: Option<Vec<u8>>,
-    /// Each recent new frame's arrival minus its moment.
-    lags: VecDeque<f64>,
-    hold: Option<Hold>,
-    /// New game frames taken from the slot, uploaded into planes of their own, waiting for their
-    /// turn as B; and a set of planes to reuse.
-    waiting: VecDeque<Waiting>,
-    spare: Option<Planes>,
-    a: Option<Real>,
-    b: Option<Real>,
-    info: Option<FrameInfo>,
+    /// The timing both OSes share: the cadence, the hold, the waiting frames, A and B.
+    schedule: Schedule<Planes, Frame>,
     /// Which of `Sized::lum` is B's, and which of `Sized::block` is this pair's field.
     lum_b: usize,
     block_cur: usize,
-    /// Last pair's field is there to be a candidate.
-    field_history: bool,
-    /// This pair has a motion field.
-    flow_valid: bool,
-    last_capture_at: f64,
-    /// Frames shown as with it Off, held by the delay stage.
-    held: PictureDelay<Frame>,
     refresh: Refresh,
-    /// The capture time of the last real frame timed to the screen.
-    timed: f64,
     pending: VecDeque<(u32, Stamps)>,
     last_sync: Option<(u32, f64)>,
     period: f64,
-    /// Presents since `counted_since`, and the shown rate from the last full second.
-    presents: u32,
-    counted_since: Instant,
-    shown_fps: Option<f64>,
     reported: bool,
-    /// A refresh reached B's moment with no new frame waiting.
-    starved: bool,
-    /// Which refreshes move the picture on under a Target, and the moment last shown.
-    pace: rules::Pace,
-    shown_moment: Option<f64>,
 }
 
 /// Runs Frame generation until it turns Off or the slot closes.
@@ -326,13 +271,8 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
             return Ok(Ended::Off);
         }
         g.refresh.follow(r);
-        let aim = lock(&shared.framegen).target;
-        let state = g.state(aim);
-        {
-            let mut framegen = lock(&shared.framegen);
-            framegen.state = state;
-            framegen.refresh_hz = g.refresh.hz;
-        }
+        g.schedule.refresh_hz = g.refresh.hz;
+        let state = g.schedule.publish(shared);
         // Minimised, generation pauses (frames show as with it Off, unseen).
         let paused = rules::reset_for(rules::Event::Minimised).pause && unsafe { IsIconic(r.surface.parent) }.as_bool();
         let closed = if matches!(state, State::Generating { .. }) && !paused { g.each_refresh(r, slot, shared)? } else { g.as_with_it_off(r, slot, shared) };
@@ -342,195 +282,63 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
     }
 }
 
+/// How the schedule judges a capture: its Video format, and its luma grid for the repeat test.
+fn capture_of(frame: &Frame) -> Capture {
+    let f = frame.format;
+    let (w, h) = (f.width as usize, f.height as usize);
+    let step = match f.pixel_format {
+        PixelFormat::Nv12 => Some(1),
+        PixelFormat::Yuy2 => Some(2),
+        // Compressed: no luma without decoding, so every capture counts as new.
+        PixelFormat::Mjpeg => None,
+    };
+    let grid = step.and_then(|step| frame.with_pixels(|bytes, pitch| rules::luma_grid(w, h, |x, y| bytes.get(y * pitch + x * step).copied().unwrap_or(0))).ok());
+    Capture { key: FormatKey::new(layout(f.pixel_format), f.width, f.height, f.fps), grid, stamps: frame.stamps }
+}
+
 impl<'s> Generator<'s> {
     fn new(shaders: &'s Shaders) -> Self {
         Self {
             shaders,
             sized: None,
             a_planes: None,
-            format: None,
-            cadence: Cadence::default(),
-            clock: GameClock::default(),
-            grid: None,
-            lags: VecDeque::new(),
-            hold: None,
-            waiting: VecDeque::new(),
-            spare: None,
-            a: None,
-            b: None,
-            info: None,
+            schedule: Schedule::new(host_seconds()),
             lum_b: 0,
             block_cur: 0,
-            field_history: false,
-            flow_valid: false,
-            last_capture_at: host_seconds(),
-            held: PictureDelay::default(),
             refresh: Refresh { hz: 60.0, checked: None },
-            timed: 0.0,
             pending: VecDeque::new(),
             last_sync: None,
             period: 0.0,
-            presents: 0,
-            counted_since: Instant::now(),
-            shown_fps: None,
             reported: false,
-            starved: false,
-            pace: rules::Pace::default(),
-            shown_moment: None,
         }
-    }
-
-    /// What it's doing: finding the cadence, generating, or nothing to add.
-    fn state(&mut self, aim: Option<f64>) -> State {
-        let Some(rate) = self.cadence.rate() else { return State::Finding };
-        // With a Target, that's the rate to fill.
-        let fill = aim.map_or(self.refresh.hz, |aim| aim.min(self.refresh.hz));
-        if rules::nothing_to_add(rate, fill) {
-            return State::NothingToAdd { game: rate, by_target: aim.is_some_and(|aim| aim < self.refresh.hz) };
-        }
-        // The hold is set once the lags have been measured on the locked clock for a second: the
-        // ones from before the lock follow a different clock (at 1080p50 they once left the
-        // margin 5 ms short, and every third game frame came in late).
-        if self.hold.is_none() {
-            if (self.lags.len() as f64) < rate * rules::SETTLE {
-                return State::Finding;
-            }
-            self.hold = Some(Hold::for_lock(rate, self.lags.make_contiguous(), self.refresh.period()));
-        }
-        let hold = self.hold.expect("set above");
-        // A window on a slower second screen still wakes at the main screen's rate, and the extra
-        // presents never reach the screen: what's shown is at most its own refresh.
-        State::Generating { game: rate, shown: self.shown_fps.map_or(fill, |shown| shown.min(fill)), added: hold.lag }
     }
 
     /// Back to Off: the last picture stays as it is; everything made here goes.
     fn leave(&mut self, r: &mut Renderer) {
         // Whatever's held still shows, as Off would.
-        if let Some(frame) = self.held.drain().last() {
+        if let Some(frame) = self.schedule.leave() {
             let _ = r.draw(Some(&frame));
         }
         unbind(&r.context);
     }
 
-    fn capture_interval(&self) -> f64 {
-        1.0 / self.cadence.capture_rate().filter(|r| *r > 1.0).unwrap_or(60.0)
-    }
-
-    /// The history goes (No signal, the card unplugged, a new Video format): real frames only
-    /// until there's a pair again.
-    fn drop_history(&mut self) {
-        self.a = None;
-        self.b = None;
-        while let Some(waiting) = self.waiting.pop_front() {
-            self.spare = Some(waiting.planes);
-        }
-        self.field_history = false;
-        self.flow_valid = false;
-        self.starved = false;
-        self.shown_moment = None;
-    }
-
-    /// Judges one capture: new or a Repeated frame, and what it does to the cadence. Returns the
-    /// moment of a capture that counts as a new game frame.
-    fn judge(&mut self, frame: &Frame) -> Option<f64> {
-        let f = frame.format;
-        // The frame rate is part of it: 1440p30 -> 1440p25 kept the 30 fps lock for seconds, and
-        // new frames came in at 25 against a 30 fps clock, each one counted late (#265).
-        let key = (f.pixel_format, f.width, f.height, (f.fps * 1000.0).round() as u64);
-        if self.format != Some(key) {
-            // A new Video format or Source: the history goes and the cadence locks again.
-            let reset = rules::reset_for(rules::Event::NewFormat);
-            if reset.drop_history {
-                self.drop_history();
-            }
-            if reset.lock_again {
-                self.cadence.reset();
-                self.clock.reset();
-                self.lags.clear();
-                self.hold = None;
-                self.grid = None;
-            }
-            self.format = Some(key);
-        }
-        let (w, h) = (f.width as usize, f.height as usize);
-        let step = match f.pixel_format {
-            PixelFormat::Nv12 => Some(1),
-            PixelFormat::Yuy2 => Some(2),
-            // Compressed: no luma without decoding, so every capture counts as new.
-            PixelFormat::Mjpeg => None,
-        };
-        let grid = step.and_then(|step| frame.with_pixels(|bytes, pitch| rules::luma_grid(w, h, |x, y| bytes.get(y * pitch + x * step).copied().unwrap_or(0))).ok());
-        let new = match (&grid, &self.grid) {
-            (Some(now), Some(last)) => rules::change(last, now).is_none_or(|c| !rules::is_repeat(c)),
-            _ => true,
-        };
-        if new && grid.is_some() {
-            self.grid = grid;
-        }
-        let capture = frame.stamps.capture;
-        if let Some(rate) = self.cadence.capture(capture, new) {
-            // A new lock: its hold is set from the lags measured from now on, and stays until the
-            // next one.
-            self.lags.clear();
-            self.hold = None;
-            crate::log::info("video", format!("Frame generation locked to {rate:.2} fps"));
-        }
-        if !(new || self.cadence.every_capture()) {
-            return None;
-        }
-        let moment = self.clock.new_frame(capture, self.cadence.rate());
-        self.lags.push_back(frame.stamps.arrival - moment);
-        while self.lags.len() > LAGS {
-            self.lags.pop_front();
-        }
-        Some(moment)
-    }
-
-    /// One step while frames show as with it Off: the newest frame on arrival, through the delay
-    /// stage. Returns `true` once the slot is closed.
+    /// One step while frames show as with it Off. Returns `true` once the slot is closed.
     fn as_with_it_off(&mut self, r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &VideoShared) -> bool {
-        // Leaving generation: the pair is gone, and the next frame shows as Off would.
-        if self.b.is_some() || !self.waiting.is_empty() {
-            self.drop_history();
-        }
-        let delay = lock(&shared.delay).seconds(self.capture_interval());
-        let wait = self.held.next_due(delay).map_or(Duration::from_millis(100), |due| Duration::from_secs_f64((due - host_seconds()).clamp(0.0, 0.1)));
-        match slot.take_timeout(wait) {
-            Taken::Frame(frame) => {
-                self.last_capture_at = host_seconds();
-                self.judge(&frame);
-                self.held.push(frame);
+        let reported = &mut self.reported;
+        self.schedule.as_with_it_off(slot, shared, host_seconds, capture_of, |frame| {
+            if let Err(error) = r.draw(Some(frame))
+                && !std::mem::replace(reported, true)
+            {
+                eprintln!("video: {error}");
             }
-            Taken::TimedOut => {}
-            Taken::Closed => return true,
-        }
-        let (due, skipped) = self.held.take_due(host_seconds(), delay);
-        if skipped > 0 {
-            lock(&shared.stats).dropped(skipped);
-        }
-        if let Some(frame) = due
-            && let Err(error) = r.draw(Some(&frame))
-            && !std::mem::replace(&mut self.reported, true)
-        {
-            eprintln!("video: {error}");
-        }
-        false
-    }
-
-    /// How far each refresh's moment trails the host clock: the hold, through the picture-delay
-    /// stage it shares with Buffering and a negative A/V sync offset (§3.3).
-    fn behind(&self, shared: &VideoShared) -> f64 {
-        let hold = self.hold.unwrap_or_else(|| Hold::for_lock(self.cadence.rate().unwrap_or(60.0), &[], self.refresh.period()));
-        let delay = *lock(&shared.delay);
-        let buffering = delay.buffering_frames.min(2) as f64 * self.capture_interval();
-        hold.behind(rules::stage(hold.added, buffering, delay.av_sync_offset_ms).picture)
+        })
     }
 
     /// One refresh while generating. Returns `true` once the slot is closed.
     fn each_refresh(&mut self, r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &VideoShared) -> Result<bool> {
         // The held moment's still is cheaper than waking every refresh with nothing new to show.
-        if self.b.is_none() && self.waiting.is_empty() || host_seconds() - self.last_capture_at > QUIET {
-            if self.b.is_some() && host_seconds() - self.last_capture_at > QUIET {
+        if self.schedule.idle(host_seconds()) {
+            if self.schedule.has_b() && self.schedule.quiet(host_seconds()) {
                 // No signal, or the card went: the last real frame stays, never a generated one.
                 let reset = rules::reset_for(rules::Event::Unplugged);
                 if reset.last_real_frame {
@@ -538,14 +346,14 @@ impl<'s> Generator<'s> {
                     self.draw(r, &target, shared, 1.0)?;
                     unsafe { r.swap_chain.Present(1, DXGI_PRESENT(0)).ok()? };
                 }
-                self.drop_history();
+                self.schedule.drop_history();
             }
             match slot.take_timeout(Duration::from_millis(100)) {
                 Taken::Frame(frame) => self.take_from_slot(r, frame)?,
                 Taken::TimedOut => return Ok(false),
                 Taken::Closed => return Ok(true),
             }
-            if self.waiting.is_empty() {
+            if !self.schedule.has_waiting() {
                 return Ok(false);
             }
         }
@@ -559,58 +367,21 @@ impl<'s> Generator<'s> {
             Taken::TimedOut => {}
             Taken::Closed => return Ok(true),
         }
-        if !matches!(self.state(lock(&shared.framegen).target), State::Generating { .. }) {
+        if !matches!(self.schedule.state(lock(&shared.framegen).target), State::Generating { .. }) {
             // A new Video format or a new lock with nothing to add: show it as with it Off.
             return Ok(false);
         }
 
-        let moment = now - self.behind(shared);
-        // Catching up after a stall: only the newest due frame is worth a pre-pass.
-        while self.waiting.len() >= 2 && self.waiting[1].real.moment <= moment {
-            self.spare = self.waiting.pop_front().map(|w| w.planes);
-            lock(&shared.stats).dropped(1);
+        let tick = self.schedule.refresh(now, shared);
+        if let Some(next) = tick.take_in {
+            self.take_in(r, next)?;
         }
-        if self.b.is_none_or(|b| moment >= b.moment) {
-            match self.waiting.pop_front() {
-                Some(next) => {
-                    // Its pair should have started on an earlier refresh and it wasn't there yet:
-                    // shown late, a Hiccup. Not after a still stretch, when no new frame was due.
-                    // (Comparing moments instead counted frames that were on time whenever the
-                    // game's clock put two frames a little under a game frame apart.)
-                    let interval = self.clock.interval(self.cadence.rate());
-                    if self.starved && self.b.is_some_and(|b| next.real.moment - b.moment < 1.5 * interval) {
-                        lock(&shared.stats).late_frame();
-                    }
-                    self.starved = false;
-                    self.take_in(r, next)?;
-                }
-                None => self.starved = self.b.is_some(),
-            }
-        }
-
-        // With a Target below the refresh, only some refreshes move the picture on, spread as
-        // evenly as whole refreshes allow; the rest show the same moment again.
-        let aim = lock(&shared.framegen).target;
-        let new_picture = self.pace.tick(aim, self.refresh.hz) || self.shown_moment.is_none();
-        if new_picture {
-            self.shown_moment = Some(moment);
-        }
-        let moment = self.shown_moment.unwrap_or(moment);
-        let phase = match (self.a, self.b) {
-            (Some(a), Some(b)) => rules::phase(moment, a.moment, b.moment, self.clock.interval(self.cadence.rate())),
-            _ => 1.0,
-        };
-        self.draw(r, &target, shared, phase)?;
+        self.draw(r, &target, shared, tick.phase)?;
         unsafe { r.swap_chain.Present(1, DXGI_PRESENT(0)).ok()? };
-        self.count_picture(new_picture);
-        // Each real frame is timed to when its own moment is on screen: A's moment has passed
-        // once this refresh is past phase 0 (a new B is taken in just as it does), B's at phase 1.
-        for real in [self.a, self.b].into_iter().flatten() {
-            if moment >= real.moment && real.stamps.capture > self.timed {
-                self.timed = real.stamps.capture;
-                if let Ok(id) = unsafe { r.swap_chain.GetLastPresentCount() } {
-                    self.pending.push_back((id, real.stamps));
-                }
+        // Each real frame is timed to when its own moment is on screen.
+        for stamps in self.schedule.shown(tick.moment, tick.new_picture) {
+            if let Ok(id) = unsafe { r.swap_chain.GetLastPresentCount() } {
+                self.pending.push_back((id, stamps));
             }
         }
         self.match_presents(r, shared);
@@ -620,54 +391,26 @@ impl<'s> Generator<'s> {
     /// A capture from the slot: a new game frame is uploaded into planes of its own and waits for
     /// its turn; a repeat goes.
     fn take_from_slot(&mut self, r: &mut Renderer, frame: Frame) -> Result<()> {
-        self.last_capture_at = host_seconds();
-        let Some(moment) = self.judge(&frame) else { return Ok(()) };
-        // More than this waiting means the hold can't keep up: the oldest goes.
-        if self.waiting.len() >= 2 {
-            self.spare = self.waiting.pop_front().map(|w| w.planes);
-        }
-        let mut planes = self.spare.take();
+        let Some((real, mut planes)) = self.schedule.take(host_seconds(), capture_of(&frame)) else { return Ok(()) };
         let (width, height) = r.upload_to(&mut planes, &frame)?;
         let info = FrameInfo { width, height, layout: layout(frame.format.pixel_format), os_squeezed: false };
-        self.waiting.push_back(Waiting { planes: planes.expect("uploaded"), info, real: Real { stamps: frame.stamps, moment } });
+        self.schedule.push_waiting(Waiting { planes: planes.expect("uploaded"), info, real });
         Ok(())
-    }
-
-    /// Counts the pictures shown, for the shown rate: every refresh, or with a Target only those
-    /// that move the picture on.
-    fn count_picture(&mut self, new_picture: bool) {
-        self.presents += new_picture as u32;
-        let elapsed = self.counted_since.elapsed().as_secs_f64();
-        if elapsed >= 1.0 {
-            self.shown_fps = Some(self.presents as f64 / elapsed);
-            self.presents = 0;
-            self.counted_since = Instant::now();
-        }
     }
 
     /// A new game frame becomes B: the planes rotate (B's become A's, the old A's are kept for the
     /// next upload), then the pre-pass builds B's pyramid and the motion field from A to B.
-    fn take_in(&mut self, r: &mut Renderer, next: Waiting) -> Result<()> {
-        let Waiting { planes, info, real } = next;
-        let old_a = std::mem::replace(&mut self.a_planes, r.planes.replace(planes));
-        if old_a.is_some() {
-            self.spare = old_a;
+    fn take_in(&mut self, r: &mut Renderer, next: Waiting<Planes>) -> Result<()> {
+        let Waiting { planes, info, .. } = next;
+        if let Some(old_a) = std::mem::replace(&mut self.a_planes, r.planes.replace(planes)) {
+            self.schedule.give_back(old_a);
         }
         let (w, h) = (info.width, info.height);
-        if self.info.is_some_and(|i| (i.width, i.height, i.layout) != (w, h, info.layout)) || self.a_planes.as_ref().is_some_and(|a| a.key != r.planes.as_ref().expect("uploaded").key) {
-            // The picture changed shape: no pair across it.
-            self.a = None;
-            self.b = None;
-            self.field_history = false;
-        }
-        self.info = Some(info);
         if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
             self.sized = None;
             self.sized = Some(Sized::new(&r.device, w, h)?);
-            self.field_history = false;
+            self.schedule.field_history = false;
         }
-        self.a = self.b;
-        self.b = Some(real);
         self.lum_b = 1 - self.lum_b;
         self.pre_pass(r, info)
     }
@@ -676,26 +419,28 @@ impl<'s> Generator<'s> {
     fn pre_pass(&mut self, r: &Renderer, info: FrameInfo) -> Result<()> {
         let sized = self.sized.as_ref().expect("made in take_in");
         let b = r.planes.as_ref().expect("uploaded");
-        let pair = self.a.is_some().then_some((self.block_cur, self.field_history));
-        self.flow_valid = pre_pass(self.shaders, &r.context, &r.pass.bilinear, sized, self.lum_b, b, info, pair)?;
-        if self.flow_valid {
+        let pair = self.schedule.has_pair().then_some((self.block_cur, self.schedule.field_history));
+        let flow_valid = pre_pass(self.shaders, &r.context, &r.pass.bilinear, sized, self.lum_b, b, info, pair)?;
+        self.schedule.flow_valid = flow_valid;
+        if flow_valid {
             self.block_cur = 1 - self.block_cur;
-            self.field_history = true;
+            self.schedule.field_history = true;
         }
         Ok(())
     }
 
     /// This refresh's picture at `phase` between A and B: the video pass in its blend mode.
     fn draw(&self, r: &Renderer, target: &ID3D11RenderTargetView, shared: &VideoShared, phase: f64) -> Result<()> {
-        let (Some(info), Some(b), Some(sized)) = (self.info, r.planes.as_ref(), self.sized.as_ref()) else {
+        let (Some(info), Some(b), Some(sized)) = (self.schedule.info(), r.planes.as_ref(), self.sized.as_ref()) else {
             unsafe { r.context.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0]) };
             return Ok(());
         };
         let settings = *lock(&shared.picture);
         let plan = picture::plan(info, &settings, (r.size.0 as f64, r.size.1 as f64));
-        let a = if self.a.is_some() { self.a_planes.as_ref().unwrap_or(b) } else { b };
-        let phase = if self.a.is_some() { phase } else { 1.0 };
-        blend(self.shaders, &r.pass, &r.context, target, &plan, a, b, sized, phase, self.flow_valid)
+        let pair = self.schedule.has_pair();
+        let a = if pair { self.a_planes.as_ref().unwrap_or(b) } else { b };
+        let phase = if pair { phase } else { 1.0 };
+        blend(self.shaders, &r.pass, &r.context, target, &plan, a, b, sized, phase, self.schedule.flow_valid)
     }
 
     /// Matches recorded presents to DXGI's frame statistics, every refresh: the present that

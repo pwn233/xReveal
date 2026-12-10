@@ -10,6 +10,8 @@
 
 use std::collections::VecDeque;
 
+pub mod schedule;
+
 /// The rates a game can lock to, lowest first. A rate equal to the capture rate always fits, so it
 /// isn't one of these: when none of them fits, the lock is the capture rate.
 pub const STANDARD_RATES: [f64; 6] = [24.0, 25.0, 30.0, 48.0, 50.0, 60.0];
