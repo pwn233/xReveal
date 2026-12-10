@@ -33,6 +33,10 @@ use crate::video::picture::{self, FrameInfo, Layout, Plan, ShaderParams};
 use crate::video::{VideoShared, lock, timing};
 use crate::video::slot::FrameSlot;
 
+#[path = "framegen.rs"]
+#[allow(dead_code, reason = "wired into the video loop next (#265)")]
+mod framegen;
+
 const SHADER: &str = include_str!("video.metal");
 
 /// `420v`: bi-planar 4:2:0, video range (macOS squeezed the card's levels into it).
@@ -83,6 +87,8 @@ pub fn run(target: RenderTarget, slot: &FrameSlot<PixelBuffer>, shared: Arc<Vide
 pub struct VideoPass {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The compiled video shader library, which Frame generation's blend mode is also built from.
+    library: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
 
 impl VideoPass {
@@ -100,7 +106,7 @@ impl VideoPass {
         let pipeline = device
             .newRenderPipelineStateWithDescriptor_error(&descriptor)
             .map_err(|e| format!("video pipeline failed: {}", e.localizedDescription()))?;
-        Ok(Self { queue, pipeline })
+        Ok(Self { queue, pipeline, library })
     }
 
     /// Encodes one frame: clears `target` to black and draws `planes` through `plan`.
@@ -291,14 +297,14 @@ mod gpu_tests {
         MTLResourceOptions, MTLSize, MTLStorageMode, MTLTextureDescriptor, MTLTextureUsage,
     };
 
-    fn device() -> Retained<ProtocolObject<dyn MTLDevice>> {
+    pub(super) fn device() -> Retained<ProtocolObject<dyn MTLDevice>> {
         // CI's paravirtual GPU isn't always the "default" device for a command-line process.
         MTLCreateSystemDefaultDevice()
             .or_else(|| MTLCopyAllDevices().firstObject())
             .expect("a Metal device (local GPU or CI's paravirtual one)")
     }
 
-    fn texture(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, (width, height): (usize, usize), bytes: &[u8], bpp: usize) -> Texture {
+    pub(super) fn texture(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, (width, height): (usize, usize), bytes: &[u8], bpp: usize) -> Texture {
         let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, width, height, false) };
         desc.setUsage(MTLTextureUsage::ShaderRead);
         let t = device.newTextureWithDescriptor(&desc).expect("texture");

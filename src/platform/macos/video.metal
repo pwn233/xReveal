@@ -92,20 +92,15 @@ static float4 catmull_rom_5(texture2d<float> plane, float2 position, float2 size
     return sum / (sx.y + sy.y - sx.y * sy.y);
 }
 
-fragment float4 video_fragment(VertexOut in [[stage_in]],
-                               texture2d<float> first [[texture(0)]],
-                               texture2d<float> second [[texture(1)]],
-                               constant Params& p [[buffer(0)]]) {
-    int layout = int(p.misc.y + 0.5);
-    float2 src = source_uv(p, in.uv);
-
+// One picture's colour at source UV `src`, from its planes (`first`, `second`).
+static float3 shade(texture2d<float> first, texture2d<float> second, constant Params& p, float2 src, int layout) {
     // NV12 (what macOS cards send): each plane is its own texture, so the hardware can filter.
     if (layout == 0) {
         float luma = catmull_rom_5(first, src, p.sizes.xy).r;
         float2 chroma = catmull_rom_5(second, src, p.sizes.zw).rg;
         float4 ycc = float4(luma, chroma, 1.0);
         float3 rgb = saturate(float3(dot(p.colour[0], ycc), dot(p.colour[1], ycc), dot(p.colour[2], ycc)));
-        return float4(pow(rgb, float3(p.misc.x)), 1.0);
+        return pow(rgb, float3(p.misc.x));
     }
 
     // Luma: 4×4 Catmull-Rom taps, clamped at the edges.
@@ -142,5 +137,93 @@ fragment float4 video_fragment(VertexOut in [[stage_in]],
 
     float4 ycc = float4(luma, chroma, 1.0);
     float3 rgb = saturate(float3(dot(p.colour[0], ycc), dot(p.colour[1], ycc), dot(p.colour[2], ycc)));
-    return float4(pow(rgb, float3(p.misc.x)), 1.0);
+    return pow(rgb, float3(p.misc.x));
+}
+
+fragment float4 video_fragment(VertexOut in [[stage_in]],
+                               texture2d<float> first [[texture(0)]],
+                               texture2d<float> second [[texture(1)]],
+                               constant Params& p [[buffer(0)]]) {
+    return float4(shade(first, second, p, source_uv(p, in.uv), int(p.misc.y + 0.5)), 1.0);
+}
+
+// ---------------------------------------------------------------- Frame generation's blend mode
+//
+// While Frame generation is On (docs/spec/v1.md §3.3, §3.4; ADR 0003), each refresh runs this
+// second mode of the same pass: the picture at the refresh's phase between the new frames A and B,
+// sampled along the motion field the pre-pass (`framegen.metal`) wrote, then the steps above.
+// Guards: a scene cut shows A, then B; a fade the vectors don't explain and low-confidence pixels
+// fall back to a blend; still pixels (HUD, text) keep a zero vector; where the two warps disagree
+// (occlusion) the nearer frame's warp counts. The warped samples are fetched only where a pixel
+// moves. A and B stay in their own planes (B in textures 0/1, as in `video_fragment`; A in 2/3).
+// Mirrors `ps_blend` in `video.hlsl` line for line.
+
+// The flow field is looked up by UV (the planes above are sampled in texels).
+constexpr sampler bilinear_uv(coord::normalized, filter::linear, address::clamp_to_edge);
+
+// Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5 (#258); tuned again in the
+// hands-on checks.
+constant float CUT = 0.16;    // mean |A − B| at 1/16 res: a scene cut (without a field)
+constant float CUT_MC = 0.07; // mean block residual at the best vectors: a scene cut
+constant float FADE = 0.012;  // |mean A − mean B|: a fade, where motion is unreliable
+
+static float luma_of(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }
+
+fragment float4 blend_fragment(VertexOut in [[stage_in]],
+                               texture2d<float> first [[texture(0)]],
+                               texture2d<float> second [[texture(1)]],
+                               texture2d<float> a_first [[texture(2)]],
+                               texture2d<float> a_second [[texture(3)]],
+                               texture2d<float> flow [[texture(4)]],         // per half-res pixel: A → B motion in UV, z match cost
+                               texture2d<float> global_stats [[texture(5)]], // mean A, mean B, mean |A − B|, mean block residual
+                               constant Params& p [[buffer(0)]],
+                               constant float4& gen [[buffer(1)]]) {        // x phase (0 = A, 1 = B), y the field is this pair's (1/0)
+    int layout = int(p.misc.y + 0.5);
+    float2 src = source_uv(p, in.uv);
+    float t = gen.x;
+    float3 b0 = shade(first, second, p, src, layout);
+    if (t >= 1.0) return float4(b0, 1.0);
+    float3 a0 = shade(a_first, a_second, p, src, layout);
+    if (t <= 0.0) return float4(a0, 1.0);
+    float4 g = global_stats.read(uint2(0));
+    // A cut leaves a large residual even at the best vectors; a fast pan doesn't.
+    bool cut = g.w >= 0.0 ? (g.w > CUT_MC && g.z > CUT * 0.5) : g.z > CUT;
+    if (cut) return float4(t < 0.5 ? a0 : b0, 1.0);
+    float3 blend = mix(a0, b0, t);
+    if (gen.y < 0.5) return float4(blend, 1.0);
+    float4 f = flow.sample(bilinear_uv, src, level(0));
+    float2 v = f.xy;
+    // Low confidence: a poor best match.
+    float conf = 1.0 - saturate((f.z - 0.02) / 0.06);
+    // A fade: the brightness moves and motion compensation doesn't explain the change (a pan
+    // from sky to shade moves the brightness too, but its residual drops at the right vectors).
+    float unexplained = g.w >= 0.0 ? saturate((g.w / max(g.z, 1e-4) - 0.4) / 0.3) : 1.0;
+    conf *= 1.0 - saturate((abs(g.x - g.y) - FADE) / FADE) * unexplained;
+    // A patch that didn't change (HUD, text over a moving world): no warp. Judged on the 3x3
+    // half-res patch around it, not the pixel alone: on a moving texture a single pixel's luma
+    // often matches by chance, and those islands of no warp tore the picture. And only where
+    // standing still explains it better than the motion does: a flat wall matches itself in
+    // place too, and leaving it unwarped in a fast pan cut holes in what moved over it.
+    float still = (1.0 - saturate((f.w - 0.012) / 0.03)) * saturate((f.z - f.w) / 0.02);
+    // Where the field breaks (an object's edge moving against its background), the vectors
+    // around a pixel disagree and any one of them tears the edge: cross-fade there instead.
+    float2 step = 6.0 * 2.0 / p.sizes.xy;
+    float spread = 0.0;
+    for (int n = 0; n < 4; n++) {
+        float2 o = n == 0 ? float2(step.x, 0) : n == 1 ? float2(-step.x, 0) : n == 2 ? float2(0, step.y) : float2(0, -step.y);
+        spread = max(spread, length((flow.sample(bilinear_uv, src + o, level(0)).xy - v) * p.sizes.xy));
+    }
+    float consistent = 1.0 - saturate((spread - 4.0) / 12.0);
+    float w = conf * (1.0 - still) * consistent;
+    float2 vpx = v * p.sizes.xy;
+    float3 o = blend;
+    if (w > 0.002 && dot(vpx, vpx) > 0.01) {
+        float3 a = shade(a_first, a_second, p, src - t * v, layout);
+        float3 b = shade(first, second, p, src + (1.0 - t) * v, layout);
+        // The two warps disagree (occlusion, a wrong vector): trust the nearer frame's warp.
+        float disagree = saturate((abs(luma_of(a) - luma_of(b)) - 0.06) / 0.08);
+        float3 warped = mix(mix(a, b, t), t < 0.5 ? a : b, disagree);
+        o = mix(blend, warped, w);
+    }
+    return float4(o, 1.0);
 }
