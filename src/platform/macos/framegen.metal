@@ -1,5 +1,8 @@
 // Frame generation's motion pre-pass (docs/spec/v1.md §3.4, ADR 0003; method from #258). Runs once
-// per new game frame, in compute, into xReveal-owned textures:
+// per new game frame, into xReveal-owned textures. Each kernel is a tile dispatch in a render pass
+// of its own, not compute: the first compute or blit encoder costs Metal ~40 MB of GPU-owned memory
+// (#265). Each threadgroup is one 16x16 tile with the HLSL's `numthreads`, and its threadgroup
+// memory is passed in, as tile functions require:
 //
 // 1. A half-res luma pyramid (5 levels) straight from the frame's own upload planes.
 // 2. A block-matching motion field (8x8 blocks, coarse to fine, two-way: A at x - v/2 against B at
@@ -43,7 +46,9 @@ static float plane_luma(texture2d<float> plane, int2 p, int layout) {
 kernel void cs_luma(constant Cs& u [[buffer(0)]],
                     texture2d<float> plane [[texture(0)]],
                     texture2d<float, access::write> out_lum [[texture(5)]],
-                    uint3 id [[thread_position_in_grid]]) {
+                    ushort2 tg [[threadgroup_position_in_grid]],
+                    ushort2 tl [[thread_position_in_threadgroup]]) {
+    uint3 id = uint3(uint2(tg) * 8 + uint2(tl), 0);
     if (any(id.xy >= uint2(u.cs_size.xy))) return;
     int2 p = int2(id.xy) * 2;
     int2 m = int2(u.cs_size.zw) - 1;
@@ -57,7 +62,9 @@ kernel void cs_luma(constant Cs& u [[buffer(0)]],
 kernel void cs_luma_down(constant Cs& u [[buffer(0)]],
                          texture2d<float> lum_b [[texture(2)]],
                          texture2d<float, access::write> out_lum [[texture(5)]],
-                         uint3 id [[thread_position_in_grid]]) {
+                         ushort2 tg [[threadgroup_position_in_grid]],
+                         ushort2 tl [[thread_position_in_threadgroup]]) {
+    uint3 id = uint3(uint2(tg) * 8 + uint2(tl), 0);
     if (any(id.xy >= uint2(u.cs_size.xy))) return;
     int2 p = int2(id.xy) * 2;
     int2 m = int2(u.cs_size.zw) - 1;
@@ -74,8 +81,9 @@ kernel void cs_global(constant Cs& u [[buffer(0)]],
                       texture2d<float> lum_b [[texture(2)]],
                       texture2d<float> parent [[texture(3)]],
                       texture2d<float, access::write> out_global [[texture(7)]],
-                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float4 gs_sum[256];
+                      ushort2 tl [[thread_position_in_threadgroup]],
+                      threadgroup float4* gs_sum [[threadgroup(0)]]) {
+    uint tid = uint(tl.y) * 16 + uint(tl.x);
     uint w = uint(u.cs_size.z), h = uint(u.cs_size.w), n = w * h;
     float4 s = 0.0;
     for (uint i = tid; i < n; i += 256) {
@@ -148,11 +156,13 @@ kernel void cs_motion(constant Cs& u [[buffer(0)]],
                       texture2d<float> parent [[texture(3)]],
                       texture2d<float> history [[texture(4)]],
                       texture2d<float, access::write> out_flow [[texture(6)]],
-                      uint2 gid [[threadgroup_position_in_grid]],
-                      uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float gs_cost[64];
-    threadgroup float gs_sad[64];
-    threadgroup float2 gs_v[64];
+                      ushort2 tg [[threadgroup_position_in_grid]],
+                      ushort2 tl [[thread_position_in_threadgroup]],
+                      threadgroup float* gs_cost [[threadgroup(0)]],
+                      threadgroup float* gs_sad [[threadgroup(1)]],
+                      threadgroup float2* gs_v [[threadgroup(2)]]) {
+    uint2 gid = uint2(tg);
+    uint tid = uint(tl.y) * 8 + uint(tl.x);
 
     float2 texel = 1.0 / u.cs_size.zw;
     float2 origin = (float2(gid) * 8.0 + 0.5) * texel;
@@ -236,7 +246,9 @@ static float median9(thread float* v) {
 kernel void cs_median(constant Cs& u [[buffer(0)]],
                       texture2d<float> parent [[texture(3)]],
                       texture2d<float, access::write> out_flow [[texture(6)]],
-                      uint3 id [[thread_position_in_grid]]) {
+                      ushort2 tg [[threadgroup_position_in_grid]],
+                      ushort2 tl [[thread_position_in_threadgroup]]) {
+    uint3 id = uint3(uint2(tg) * 8 + uint2(tl), 0);
     if (any(id.xy >= uint2(u.cs_size.xy))) return;
     int2 m = int2(u.cs_size.xy) - 1;
     float xs[9], ys[9], ss[9];
@@ -273,7 +285,9 @@ kernel void cs_select(constant Cs& u [[buffer(0)]],
                       texture2d<float> lum_b [[texture(2)]],
                       texture2d<float> parent [[texture(3)]],
                       texture2d<float, access::write> out_flow [[texture(6)]],
-                      uint3 id [[thread_position_in_grid]]) {
+                      ushort2 tg [[threadgroup_position_in_grid]],
+                      ushort2 tl [[thread_position_in_threadgroup]]) {
+    uint3 id = uint3(uint2(tg) * 8 + uint2(tl), 0);
     int2 pix = int2(id.xy);
     if (any(pix >= int2(u.cs_size.xy))) return;
     float2 texel = 1.0 / u.cs_size.xy;
@@ -281,4 +295,21 @@ kernel void cs_select(constant Cs& u [[buffer(0)]],
     uint fw = parent.get_width(), fh = parent.get_height();
     float2 v = parent.sample(bilinear, (float2(pix) + 0.5) / 8.0 / float2(fw, fh), level(0)).xy;
     out_flow.write(float4(v, pixel_cost(lum_a, lum_b, x, v, texel), pixel_cost(lum_a, lum_b, x, 0.0, texel)), uint2(pix));
+}
+
+// A new game frame's planes into xReveal's own copies, texel for texel. A render pass rather than a
+// blit: the first blit or compute encoder costs Metal ~40 MB of GPU-owned memory for good (#265).
+struct CopyOut {
+    float4 position [[position]];
+};
+
+vertex CopyOut copy_vertex(uint vid [[vertex_id]]) {
+    float2 p = float2((vid << 1) & 2, vid & 2);
+    CopyOut out;
+    out.position = float4(p * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 copy_fragment(CopyOut in [[stage_in]], texture2d<float> from [[texture(0)]]) {
+    return from.read(uint2(in.position.xy));
 }

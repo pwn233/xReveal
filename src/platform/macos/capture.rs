@@ -33,9 +33,12 @@ use crate::video::slot::FrameSlot;
 use crate::video::timing::{Stamps, Timed};
 
 /// One captured frame, as handed to the video thread.
+#[derive(Clone)]
 pub struct PixelBuffer {
     pub image: CFRetained<CVPixelBuffer>,
     pub stamps: Stamps,
+    /// The Video format's frame rate, which Frame generation keys its history and lock on (#265).
+    pub fps: f64,
 }
 
 // SAFETY: CVPixelBuffer is a reference-counted CoreFoundation object that is safe to retain,
@@ -150,7 +153,7 @@ impl Capture {
                 device.unlockForConfiguration();
             }
 
-            let stream = Stream::start(os_id, slot).map_err(|status| {
+            let stream = Stream::start(os_id, slot, native.fps).map_err(|status| {
                 if device.isInUseByAnotherApplication() {
                     busy()
                 } else {
@@ -204,18 +207,19 @@ struct Sink {
     queue: *const CMSimpleQueue,
     slot: Arc<FrameSlot<PixelBuffer>>,
     clock: Option<StreamClock>,
+    fps: f64,
 }
 
 impl Stream {
     /// Starts the first input stream of the CoreMediaIO device whose UID is `os_id` (the same UID
     /// AVFoundation calls `uniqueID`). The error is CoreMediaIO's status.
-    unsafe fn start(os_id: &str, slot: Arc<FrameSlot<PixelBuffer>>) -> Result<Self, i32> {
+    unsafe fn start(os_id: &str, slot: Arc<FrameSlot<PixelBuffer>>, fps: f64) -> Result<Self, i32> {
         unsafe {
             let devices = object_ids(kCMIOObjectSystemObject, address(kCMIOHardwarePropertyDevices, kCMIOObjectPropertyScopeGlobal));
             let device = devices.into_iter().find(|&d| uid(d).as_deref() == Some(os_id)).ok_or(-1)?;
             let stream = *object_ids(device, address(kCMIODevicePropertyStreams, kCMIODevicePropertyScopeInput)).first().ok_or(-2)?;
             let clock = clock(stream).map(StreamClock);
-            let sink = Box::into_raw(Box::new(Sink { queue: ptr::null(), slot, clock }));
+            let sink = Box::into_raw(Box::new(Sink { queue: ptr::null(), slot, clock, fps }));
             let mut queue: *mut CMSimpleQueue = ptr::null_mut();
             let status = CMIOStreamCopyBufferQueue(stream, Some(queue_altered), sink.cast(), &mut queue);
             let Some(queue) = NonNull::new(queue).filter(|_| status == 0) else {
@@ -271,7 +275,7 @@ unsafe extern "C-unwind" fn queue_altered(_stream: CMIOStreamID, _token: *mut c_
         let arrival = CACurrentMediaTime();
         if let Some(image) = unsafe { sample.image_buffer() } {
             let capture = capture_time(sink.clock.as_ref(), &sample, arrival);
-            sink.slot.put(PixelBuffer { image, stamps: Stamps { capture, arrival } });
+            sink.slot.put(PixelBuffer { image, stamps: Stamps { capture, arrival }, fps: sink.fps });
         }
     }
 }

@@ -7,8 +7,7 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::InputState;
-// Frame generation's Target box: not on macOS until the Mac port (#265).
-#[cfg(not(target_os = "macos"))]
+// Frame generation's Target box.
 use gpui_kit::component::input::{InputEvent, NumberInput, NumberInputEvent, StepAction};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 use gpui_kit::component::Icon;
@@ -116,9 +115,9 @@ pub struct DrawerModel {
     pub frame_generation: bool,
     /// Its Target in fps (`None`: the refresh), and the refresh it last saw, for the warning.
     pub frame_generation_target: Option<u32>,
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub frame_generation_refresh: Option<f64>,
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
+    /// This OS can run it (macOS 14 and later; #265). Without it the row isn't shown.
+    pub frame_generation_available: bool,
     pub frame_generation_state: crate::video::framegen::State,
     /// **Check for updates** is on (#145).
     pub check_updates: bool,
@@ -244,10 +243,8 @@ pub mod hints {
     pub const FILL_MODE: &str = "How the console's 16:9 picture fits that shape";
     pub const STRENGTH: &str = "0% looks just like Stretch. Higher keeps the centre more natural and stretches the edges more.";
     pub const CUSTOM_RATIO: &str = "Width ÷ height of your own shape, like 2.39 for a cinema ratio";
-    #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION: &str =
         "Draws in-between frames so motion fills your screen's refresh. Adds about one of the game's frames of lag, and delays the sound to match.";
-    #[cfg(not(target_os = "macos"))]
     pub const FRAME_GENERATION_TARGET: &str = "Pictures a second. Your refresh fills your screen; a lower number, such as 60, makes fewer in-between frames.";
     pub const STAY_AWAKE: &str = "Keeps your screen and computer awake while xReveal is open, even with no picture. Uses more battery.";
     pub const DRAWER_SIDE: &str = "Which side this panel opens from";
@@ -445,13 +442,11 @@ impl SettingsDrawer {
         // Typing takes effect on Enter or on leaving the box, so "120" doesn't pass through 1 and
         // 12 fps on the way; the +/- buttons and the arrow keys take effect at once.
         let target_input = cx.new(|cx| InputState::new(window, cx).default_value(model.frame_generation_target.unwrap_or(DEFAULT_TARGET).to_string()));
-        #[cfg(not(target_os = "macos"))]
         subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
                 this.commit_frame_generation_target(0, window, cx);
             }
         }));
-        #[cfg(not(target_os = "macos"))]
         subscriptions.push(cx.subscribe_in(&target_input, window, |this: &mut Self, _, event: &NumberInputEvent, window, cx| {
             let NumberInputEvent::Step(action) = event;
             this.commit_frame_generation_target(if *action == StepAction::Increment { 1 } else { -1 }, window, cx);
@@ -778,9 +773,8 @@ impl SettingsDrawer {
             let label = format!("{:.0}%", p.smart_stretch_strength * 100.0);
             out.push(slider_setting("Smart stretch strength", hints::STRENGTH, &self.sliders.strength, label));
         }
-        // Not on macOS yet: the Mac port follows once it's measured on the M3 (#265).
-        #[cfg(not(target_os = "macos"))]
-        {
+        // Not before macOS 14, which Frame generation's display link needs (#265).
+        if self.model.frame_generation_available {
             out.push(self.frame_generation_setting(cx));
         }
         out.push(self.stats_settings(cx));
@@ -796,7 +790,6 @@ impl SettingsDrawer {
     }
 
     /// Frame generation, On / Off, with a second hint line that follows what it's doing (§2.3).
-    #[cfg(not(target_os = "macos"))]
     fn frame_generation_setting(&self, cx: &mut Context<Self>) -> AnyElement {
         let on_off = chips(
             "frame-generation",
@@ -812,7 +805,6 @@ impl SettingsDrawer {
     /// Frame generation's Target, inside its setting while it's On: Your refresh, or a Custom
     /// rate typed in beside the chips, with a warning when the screen can't show it, or only
     /// unevenly.
-    #[cfg(not(target_os = "macos"))]
     fn frame_generation_target(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = theme::palette();
         let target = self.model.frame_generation_target;
@@ -841,7 +833,6 @@ impl SettingsDrawer {
     }
 
     /// Your refresh, or Custom at the rate last typed in.
-    #[cfg(not(target_os = "macos"))]
     fn choose_frame_generation_target(&mut self, custom: bool, cx: &mut Context<Self>) {
         let fps = self.target_input.read(cx).value().trim().parse::<u32>().unwrap_or(DEFAULT_TARGET).clamp(1, MAX_TARGET);
         self.set_frame_generation_target(custom.then_some(fps), cx);
@@ -850,7 +841,6 @@ impl SettingsDrawer {
     /// What's in the box, moved by `step`, kept within 1–1000 fps and written back, becomes the
     /// Custom target: a number too big (or too small) for it shows as the nearest it takes, and
     /// one that isn't a number goes back to the target it had.
-    #[cfg(not(target_os = "macos"))]
     fn commit_frame_generation_target(&mut self, step: i64, window: &mut Window, cx: &mut Context<Self>) {
         let Some(current) = self.model.frame_generation_target else { return };
         let fps = typed_target(&self.target_input.read(cx).value(), current, step);
@@ -861,14 +851,12 @@ impl SettingsDrawer {
     }
 
     /// The Custom target from the arrow keys: the box follows.
-    #[cfg(not(target_os = "macos"))]
     fn step_frame_generation_target(&mut self, fps: f32, window: &mut Window, cx: &mut Context<Self>) {
         let fps = (fps.round() as u32).clamp(1, MAX_TARGET);
         self.target_input.update(cx, |input, cx| input.set_value(fps.to_string(), window, cx));
         self.set_frame_generation_target(Some(fps), cx);
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn set_frame_generation_target(&mut self, target: Option<u32>, cx: &mut Context<Self>) {
         if target != self.model.frame_generation_target {
             self.model.frame_generation_target = target;
@@ -877,7 +865,6 @@ impl SettingsDrawer {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
     fn set_frame_generation(&mut self, on: bool, cx: &mut Context<Self>) {
         if on != self.model.frame_generation {
             self.model.frame_generation = on;
@@ -1558,7 +1545,6 @@ fn chips(id: &'static str, labels: &[&str], selected: usize, on_pick: impl Fn(&u
 }
 
 /// Chips that share the row evenly whatever their labels: two that fit side by side.
-#[cfg(not(target_os = "macos"))]
 fn even_chips(id: &'static str, labels: &[&str], selected: usize, on_pick: impl Fn(&usize, &mut Window, &mut App) + 'static) -> Div {
     chip_row(id, labels, selected, true, on_pick)
 }

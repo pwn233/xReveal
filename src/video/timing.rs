@@ -130,7 +130,6 @@ impl FrameStats {
     /// Records a frame Frame generation held (#265): on screen at `present`, when its own moment
     /// was. Its lateness was judged when it was taken in ([`late_frame`](Self::late_frame)), not
     /// from its arrival: every held frame shows well after it arrived.
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub fn presented_held(&mut self, stamps: Stamps, present: f64, estimated: bool) {
         if present <= 0.0 {
             return;
@@ -143,7 +142,6 @@ impl FrameStats {
     }
 
     /// A frame Frame generation took in after its moment was due: shown late, a Hiccup.
-    #[cfg_attr(target_os = "macos", allow(dead_code, reason = "the Mac port follows once it's measured on the M3 (#265)"))]
     pub fn late_frame(&mut self) {
         self.late += 1;
     }
@@ -196,14 +194,14 @@ pub enum Ended {
 /// The video thread's loop: takes frames from `slot`, passes them straight to `draw` when there is
 /// no delay, otherwise holds them in a [`PictureDelay`] and draws each when it is due. `draw` is
 /// responsible for reporting present times to the stats. Returns when the slot is closed.
-// macOS's video thread; Windows' uses `run_video_loop_until`, to leave it for Frame generation.
-#[cfg_attr(target_os = "windows", allow(dead_code))]
+// Both video threads use `run_video_loop_until`, to leave it for Frame generation (#265).
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn run_video_loop<T: Timed>(slot: &FrameSlot<T>, delay: &Mutex<DelaySettings>, stats: &Mutex<FrameStats>, now: impl Fn() -> f64, draw: impl FnMut(T)) {
     run_video_loop_until(slot, delay, stats, now, draw, || false);
 }
 
 /// [`run_video_loop`], also returning once `stop` says so (asked after each frame, and at least
-/// every 250 ms while frames are held): Windows leaves it when Frame generation turns on (#265).
+/// every 250 ms while frames are held): the video thread leaves it when Frame generation turns on (#265).
 pub fn run_video_loop_until<T: Timed>(
     slot: &FrameSlot<T>,
     delay: &Mutex<DelaySettings>,

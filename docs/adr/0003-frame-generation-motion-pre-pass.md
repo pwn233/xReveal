@@ -17,3 +17,4 @@ The history is kept **in the source's own planes**, not as RGB copies: on Window
 - The pre-pass's compute shaders exist twice, in MSL and HLSL, like the video shader.
 - The video shader gains a blend mode that must stay identical in both languages.
 - On macOS, Frame generation On costs one NV12 copy per new game frame.
+- On macOS the pre-pass's kernels run as tile dispatches inside render passes, and that copy is a draw, not compute or blit: the first compute or blit encoder costs Metal ~40 MB of GPU-owned memory for the life of the process, which a render pass (already paid for by the video pass) doesn't. The kernels' maths stays the HLSL's line for line; only how threads are numbered differs ([#265](https://github.com/pwn233/xReveal/issues/265)).
