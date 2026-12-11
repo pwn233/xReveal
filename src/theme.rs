@@ -70,6 +70,47 @@ fn with_alpha(colour: Hsla, a: f32) -> Hsla {
     Hsla { a, ..colour }
 }
 
+/// WCAG relative luminance of an opaque colour.
+fn luminance(c: Hsla) -> f32 {
+    let c = c.to_rgb();
+    let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+/// WCAG contrast ratio between two opaque colours.
+pub(crate) fn contrast(a: Hsla, b: Hsla) -> f32 {
+    let (la, lb) = (luminance(a), luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `a` to `b` by `t`, in sRGB, opaque.
+fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
+    let (a, b) = (a.to_rgb(), b.to_rgb());
+    let at = |x: f32, y: f32| x + (y - x) * t;
+    Rgba { r: at(a.r, b.r), g: at(a.g, b.g), b: at(a.b, b.b), a: 1.0 }.into()
+}
+
+/// What a panel at `opacity` looks like over the picture's worst case for it: black behind a light
+/// panel, white behind a dark one.
+pub(crate) fn panel_over_picture(pal: &Palette, opacity: f32) -> Hsla {
+    let behind = if pal.dark { hex(0xffffff) } else { hex(0x000000) };
+    mix(behind, Hsla { a: 1.0, ..pal.panel }, opacity.clamp(0.0, 1.0))
+}
+
+/// The palette for something drawn over the picture on a panel at `opacity`, such as the
+/// performance box (#262): muted text moves toward the text colour until it keeps 4.5:1 against
+/// the panel over the picture's worst case, or becomes the text colour where even that can't (a
+/// box let down to 0.2). In the light theme at 0.7, muted text over black otherwise read at about
+/// 2.3:1.
+pub fn over_picture(pal: Palette, opacity: f32) -> Palette {
+    let seen = panel_over_picture(&pal, opacity);
+    if contrast(pal.muted, seen) >= 4.5 {
+        return pal;
+    }
+    let muted = (1..=20).map(|step| mix(pal.muted, pal.text, step as f32 / 20.0)).find(|m| contrast(*m, seen) >= 4.5).unwrap_or(pal.text);
+    Palette { muted, ..pal }
+}
+
 /// An accent's colour: lighter on dark panels, deeper on light ones, so text in it stays readable.
 pub fn accent_colour(accent: Accent, dark: bool) -> Hsla {
     hex(match (accent, dark) {
@@ -284,17 +325,27 @@ impl AssetSource for AppAssets {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{Accent, Hsla, Look, ThemeChoice, palette_for};
+    use super::{Accent, Hsla, Look, ThemeChoice, contrast, over_picture, palette_for, panel_over_picture};
 
-    /// WCAG contrast ratio between two opaque colours.
-    fn contrast(a: Hsla, b: Hsla) -> f32 {
-        let luminance = |c: Hsla| {
-            let c = c.to_rgb();
-            let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
-            0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
-        };
-        let (la, lb) = (luminance(a), luminance(b));
-        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    #[test]
+    fn text_over_the_picture_stays_readable_at_any_box_opacity() {
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let p = palette_for(&Look { theme, ..Look::default() }, true);
+            for tenths in 2..=10 {
+                let opacity = tenths as f32 / 10.0;
+                let (boxed, seen) = (over_picture(p, opacity), panel_over_picture(&p, opacity));
+                let (ratio, best) = (contrast(boxed.muted, seen), contrast(p.text, seen));
+                assert!(ratio >= 4.5_f32.min(best) - 1e-3, "{theme:?} muted at {opacity}: {ratio:.2}, text {best:.2}");
+                assert!(contrast(boxed.text, seen) >= contrast(boxed.muted, seen), "{theme:?} at {opacity}: text stays the stronger");
+            }
+            // Opaque, nothing changes: muted already reads at 4.5:1 on its own panel.
+            assert_eq!(over_picture(p, 1.0).muted, p.muted, "{theme:?}");
+        }
+        // The case seen on the M3: light theme, 0.7, over black.
+        let light = palette_for(&Look { theme: ThemeChoice::Light, ..Look::default() }, true);
+        let seen = panel_over_picture(&light, 0.7);
+        assert!(contrast(light.muted, seen) < 3.0, "the old muted was hard to read");
+        assert!(contrast(over_picture(light, 0.7).muted, seen) >= 4.5);
     }
 
     #[test]
