@@ -241,12 +241,16 @@ fn capture_of(frame: &PixelBuffer) -> Capture {
 
 impl<'s> Generator<'s> {
     fn new(shaders: &'s Shaders) -> Self {
+        let mut schedule = Schedule::new(CACurrentMediaTime());
+        // A generated frame reaches the screen half a refresh to two refreshes after its wake, as
+        // fast as the GPU finishes it (#265): each lock's stated lag is measured, not assumed.
+        schedule.measure_lag = true;
         Self {
             shaders,
             sized: None,
             a_planes: None,
             b_planes: None,
-            schedule: Schedule::new(CACurrentMediaTime()),
+            schedule,
             lum_b: 0,
             block_cur: 0,
             link: Pacer::default(),

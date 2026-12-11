@@ -119,7 +119,20 @@ pub struct Schedule<P, F> {
     /// Which refreshes move the picture on under a Target, and the moment last shown.
     pace: rules::Pace,
     shown_moment: Option<f64>,
+    /// Corrects each lock's stated lag once from what's measured on screen (macOS sets it: there
+    /// a generated frame reaches the screen anywhere from half a refresh to two refreshes after
+    /// its wake, as fast as the GPU finishes it, #265). Windows states the formula, which matched
+    /// its measurement.
+    pub measure_lag: bool,
+    /// This lock's lag has been measured; the held frames timed for the last lock are to be
+    /// forgotten.
+    lag_measured: bool,
+    forget_held: bool,
 }
+
+/// How long a lock generates before its stated lag is corrected from the measurement, in seconds
+/// of new game frames.
+const MEASURE_FOR: f64 = 2.0;
 
 impl<P, F: Timed> Schedule<P, F> {
     /// A schedule starting at `now` (host seconds), pacing to 60 Hz until told the refresh.
@@ -148,6 +161,9 @@ impl<P, F: Timed> Schedule<P, F> {
             starved: false,
             pace: rules::Pace::default(),
             shown_moment: None,
+            measure_lag: false,
+            lag_measured: false,
+            forget_held: false,
         }
     }
 
@@ -182,12 +198,43 @@ impl<P, F: Timed> Schedule<P, F> {
     /// Works out the state for `aim` (the Target) and hands it, with the refresh it paces to, to
     /// the UI.
     pub fn publish(&mut self, shared: &VideoShared) -> State {
+        if self.measure_lag {
+            self.measure_the_lag(shared);
+        }
         let aim = lock(&shared.framegen).target;
         let state = self.state(aim);
         let mut framegen = lock(&shared.framegen);
         framegen.state = state;
         framegen.refresh_hz = self.refresh_hz;
         state
+    }
+
+    /// Once a lock has generated for [`MEASURE_FOR`], its stated lag becomes the measured one: the
+    /// share of the frames it held minus that of frames shown as with it Off. The hold itself
+    /// doesn't change.
+    fn measure_the_lag(&mut self, shared: &VideoShared) {
+        if std::mem::take(&mut self.forget_held) {
+            lock(&shared.stats).forget_held();
+        }
+        let (Some(rate), Some(hold)) = (self.cadence.rate(), self.hold.as_mut()) else { return };
+        if self.lag_measured {
+            return;
+        }
+        let Some(measured) = lock(&shared.stats).added_by_holding((rate * MEASURE_FOR) as usize) else { return };
+        // Never less than the hold, and a measurement past a few refreshes more is something else
+        // (a stall) rather than the screen.
+        let lag = measured.clamp(hold.added, hold.added + 4.0 / self.refresh_hz.max(1.0));
+        crate::log::info("video", format!("Frame generation adds {:.1} ms (measured; the formula said {:.1})", lag * 1000.0, hold.lag * 1000.0));
+        hold.lag = lag;
+        self.lag_measured = true;
+    }
+
+    /// A new lock: its hold and its lag are set afresh.
+    fn relock(&mut self) {
+        self.lags.clear();
+        self.hold = None;
+        self.lag_measured = false;
+        self.forget_held = true;
     }
 
     /// Back to Off: whatever's held still shows, as Off would.
@@ -225,8 +272,7 @@ impl<P, F: Timed> Schedule<P, F> {
             if reset.lock_again {
                 self.cadence.reset();
                 self.clock.reset();
-                self.lags.clear();
-                self.hold = None;
+                self.relock();
                 self.grid = None;
             }
             self.format = Some(capture.key);
@@ -242,8 +288,7 @@ impl<P, F: Timed> Schedule<P, F> {
         if let Some(rate) = self.cadence.capture(at, new) {
             // A new lock: its hold is set from the lags measured from now on, and stays until the
             // next one.
-            self.lags.clear();
-            self.hold = None;
+            self.relock();
             crate::log::info("video", format!("Frame generation locked to {rate:.2} fps"));
         }
         if !(new || self.cadence.every_capture()) {
@@ -533,6 +578,48 @@ mod tests {
         let new = tail.iter().filter(|(_, new)| *new).count();
         assert_eq!(new, 20, "{new} of 40 refreshes move the picture on");
         assert!(tail.windows(2).all(|w| w[0].1 != w[1].1), "every other one");
+    }
+
+    #[test]
+    fn macos_states_the_lag_it_measures_once_per_lock() {
+        let shared = shared(None);
+        let mut s: Schedule<u32, Frame> = Schedule::new(0.0);
+        s.refresh_hz = 120.0;
+        s.measure_lag = true;
+        // Frames shown as with it Off reached the screen 5 ms after they arrived.
+        let shown = |share: f64, held: bool, n: usize| {
+            let mut stats = lock(&shared.stats);
+            for i in 0..n {
+                let t = i as f64 / 60.0;
+                let stamps = Stamps { capture: t, arrival: t };
+                if held { stats.presented_held(stamps, t + share, false) } else { stats.presented(stamps, t + share, false) }
+            }
+        };
+        shown(0.005, false, 60);
+        run(&mut s, &shared, 1.0, 4.0, 0.004);
+        let added = |s: &mut Schedule<u32, Frame>| match s.state(None) {
+            State::Generating { added, .. } => added,
+            other => panic!("generating: {other:?}"),
+        };
+        let formula = added(&mut s);
+        assert!((formula - (1.0 / 30.0 + 2.0 / 120.0 + 0.001)).abs() < 1e-6, "the formula until measured: {formula}");
+        // Held frames reached it 70 ms after they arrived: 65 ms more than Off, stated after two
+        // seconds of new game frames.
+        shown(0.070, true, 59);
+        s.publish(&shared);
+        assert_eq!(added(&mut s), formula, "not yet: 59 of 60");
+        shown(0.070, true, 1);
+        s.publish(&shared);
+        assert!((added(&mut s) - 0.065).abs() < 1e-9, "{}", added(&mut s));
+        // Once per lock: what the screen does later doesn't move it (nor the sound delay).
+        shown(0.090, true, 200);
+        s.publish(&shared);
+        assert!((added(&mut s) - 0.065).abs() < 1e-9);
+        // A new lock forgets the held frames timed for this one.
+        let key = FormatKey { millifps: 50_000, ..KEY };
+        s.take(7.104, Capture { key, grid: Some(grid(9)), stamps: Stamps { capture: 7.1, arrival: 7.104 } });
+        s.publish(&shared);
+        assert_eq!(lock(&shared.stats).added_by_holding(1), None);
     }
 
     #[test]

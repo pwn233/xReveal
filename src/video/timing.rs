@@ -106,6 +106,17 @@ pub struct FrameStats {
     dropped: u64,
     late: u64,
     estimated: bool,
+    /// Arrival → on screen, apart for frames shown as with Frame generation Off and frames it
+    /// held: what it adds to the lag is the difference ([`FrameStats::added_by_holding`]).
+    off_shares: VecDeque<f64>,
+    held_shares: VecDeque<f64>,
+}
+
+fn push_share(shares: &mut VecDeque<f64>, share: f64) {
+    if shares.len() == WINDOW {
+        shares.pop_front();
+    }
+    shares.push_back(share);
 }
 
 impl FrameStats {
@@ -125,6 +136,7 @@ impl FrameStats {
             self.samples.pop_front();
         }
         self.samples.push_back((stamps, present));
+        push_share(&mut self.off_shares, present - stamps.arrival);
     }
 
     /// Records a frame Frame generation held (#265): on screen at `present`, when its own moment
@@ -139,6 +151,23 @@ impl FrameStats {
             self.samples.pop_front();
         }
         self.samples.push_back((stamps, present));
+        push_share(&mut self.held_shares, present - stamps.arrival);
+    }
+
+    /// What holding adds to the lag, measured: the median share of held frames minus that of
+    /// frames shown as with Frame generation Off, once `at_least` held frames have been timed
+    /// (and enough shown as Off, which they are until a lock's hold is set).
+    pub fn added_by_holding(&self, at_least: usize) -> Option<f64> {
+        if self.held_shares.len() < at_least.max(1) || self.off_shares.len() < 30 {
+            return None;
+        }
+        let median = |shares: &VecDeque<f64>| percentile(&mut shares.iter().copied().collect::<Vec<_>>(), 0.5);
+        Some(median(&self.held_shares)? - median(&self.off_shares)?)
+    }
+
+    /// A new lock holds for a different time: forget the held frames timed so far.
+    pub fn forget_held(&mut self) {
+        self.held_shares.clear();
     }
 
     /// A frame Frame generation took in after its moment was due: shown late, a Hiccup.
@@ -296,6 +325,26 @@ mod tests {
         assert_eq!(d.take_due(1.075, 0.05), (Some(F(1.02)), 1), "two due: show the newer, skip the older");
         assert_eq!(d.take_due(2.0, 0.05), (Some(F(1.04)), 0));
         assert_eq!(d.next_due(0.05), None);
+    }
+
+    #[test]
+    fn holding_adds_the_difference_between_held_and_off_shares() {
+        let mut s = FrameStats::default();
+        let stamps = |t: f64| Stamps { capture: t, arrival: t };
+        for i in 0..40 {
+            let t = i as f64 / 60.0;
+            s.presented(stamps(t), t + 0.004 + 0.002 * (i % 3) as f64, false);
+        }
+        assert_eq!(s.added_by_holding(10), None, "no held frames yet");
+        for i in 0..10 {
+            let t = i as f64 / 30.0;
+            s.presented_held(stamps(t), t + 0.066, false);
+        }
+        let added = s.added_by_holding(10).expect("enough of both");
+        assert!((added - 0.060).abs() < 1e-9, "66 ms held against 6 ms Off: {added}");
+        assert_eq!(s.added_by_holding(11), None, "fewer held than asked for");
+        s.forget_held();
+        assert_eq!(s.added_by_holding(1), None);
     }
 
     #[test]
