@@ -351,7 +351,9 @@ impl<P, F: Timed> Schedule<P, F> {
         !self.waiting.is_empty()
     }
 
-    /// The new game frame due to be taken in next, if one is waiting.
+    /// The new game frame due to be taken in next, if one is waiting (macOS runs its pre-pass
+    /// ahead).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn next_waiting(&self) -> Option<&Waiting<P>> {
         self.waiting.front()
     }
