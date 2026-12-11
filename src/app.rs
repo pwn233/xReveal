@@ -1583,6 +1583,8 @@ fn crash_bar(pal: theme::Palette, crashed: bool, actions: Option<CrashActions>) 
     }
     div()
         .id("crash-note")
+        // Free to shrink below its text's unwrapped width, so it wraps beside the box.
+        .min_w_0()
         .max_w(px(CRASH_BAR_WIDTH))
         .px_2()
         .py_1()
@@ -1638,7 +1640,7 @@ impl Overlays {
     fn render(&self, window: &mut Window, crash: Option<CrashActions>, extra: Vec<AnyElement>, twin: bool) -> Vec<AnyElement> {
         let pal = theme::palette();
         let panel = |child: Div| child.px_2().py_1().rounded(px(8.)).bg(pal.panel).border_1().border_color(pal.line).text_color(pal.text).text_sm();
-        let bar = |text: SharedString| panel(div().max_w(px(BAR_WIDTH))).child(text).into_any_element();
+        let bar = |text: SharedString| panel(div().min_w_0().max_w(px(BAR_WIDTH))).child(text).into_any_element();
         let side = self.side;
         let mut out = Vec::new();
         if twin && self.crash.is_none() {
@@ -1669,14 +1671,23 @@ impl Overlays {
             }
             bars.extend(extra);
         }
-        let bar_column = |bars: Vec<AnyElement>| div().flex().flex_col().items_center().gap_2().children(bars);
+        // As wide as the room it's given. Each bar sits in a row of its own, where it shrinks to
+        // fit and wraps there instead of running under the box (centred in a column, a bar kept
+        // its full width).
+        let bar_column = |bars: Vec<AnyElement>| {
+            div().w_full().min_w_0().flex().flex_col().gap_2().children(bars.into_iter().map(|bar| div().w_full().min_w_0().flex().justify_center().child(bar)))
+        };
         let mut bars = Some(bars).filter(|b| !b.is_empty());
         if let Some((stats, view)) = self.stats.clone() {
             if self.slide.moving() {
                 window.request_animation_frame();
             }
             let shown = 1.0 + self.slide.offset().as_f32() / drawer::width();
-            let (side_inset, vertical_inset) = stats_inset(stats.corner, side, shown, !self.drawer_open);
+            // At the bottom left the box always keeps clear of where the status line goes; at the
+            // bottom right only while one shows (it's rare, and could reach that far in a narrow
+            // window).
+            let status_below = !self.drawer_open && (stats.corner == crate::setup::Corner::BottomLeft || self.status.is_some());
+            let (side_inset, vertical_inset) = stats_inset(stats.corner, side, shown, status_below);
             let corner = stats.corner;
             let stats_box = || div()
                 .flex_none()
@@ -1692,22 +1703,21 @@ impl Overlays {
                 // Its text stays readable over the picture at that opacity.
                 .child(performance_box::render(&view, theme::over_picture(pal, stats.opacity())));
             if corner.is_top() {
-                // In a top corner the box and the bars share the top row, with an invisible copy of
-                // the box on the other side: the bars stay centred in the window and never run
-                // under the box (#114).
-                let area = div().flex_1().min_w_0().flex().justify_center().children(bars.take().map(bar_column));
+                // In a top corner the box and the bars share the top, and never overlap (#114). The
+                // row wraps, starting from the box's side: the box, the bars' area, then an
+                // invisible copy of the box. Wide, all three fit on one line and the bars sit
+                // centred in the window between the box and its copy. Narrower, the copy wraps away
+                // and the bars take the room beside the box. When even that is under
+                // `BARS_BESIDE_BOX`, the bars wrap below the box, across the whole width.
+                let area = div().flex_grow(1.).flex_shrink(1.).flex_basis(px(BARS_BESIDE_BOX)).min_w_0().flex().justify_center().children(bars.take().map(bar_column));
                 // The box keeps its own inset (it slides aside with the drawer on its side).
                 let slid = px(side_inset - STATS_MARGIN);
-                let row = div().absolute().top(px(vertical_inset)).left(px(STATS_MARGIN)).right(px(STATS_MARGIN)).flex().items_start().gap_3();
+                let row = div().absolute().top(px(vertical_inset)).left(px(STATS_MARGIN)).right(px(STATS_MARGIN)).flex().flex_wrap().items_start().gap_3();
                 let copy = stats_box().invisible();
                 // The twin lays the box out too, unseen, so the note lands where it's drawn.
                 let own = stats_box().when(twin, |d| d.invisible());
-                let row = if corner.is_left() {
-                    row.child(own.ml(slid)).child(area).child(copy)
-                } else {
-                    row.child(copy).child(area).child(own.mr(slid))
-                };
-                out.push(row.into_any_element());
+                let row = if corner.is_left() { row.child(own.ml(slid)) } else { row.flex_row_reverse().child(own.mr(slid)) };
+                out.push(row.child(area).child(copy).into_any_element());
             } else if !twin {
                 out.push(
                     stats_box()
@@ -2172,16 +2182,20 @@ fn frame_generation_json(state: crate::video::framegen::State, refresh_hz: Optio
     json
 }
 
-/// How far from the window's side the performance box sits: clear of the drawer when it is open
-/// on that side (following its slide), and of the status line below it at the bottom left.
 /// How far the performance box and the top bars keep from the window's edges.
 const STATS_MARGIN: f32 = 12.0;
 
-pub fn stats_inset(corner: crate::setup::Corner, drawer_side: DrawerSide, drawer_shown: f32, status_shown: bool) -> (f32, f32) {
+/// The narrowest the top bars get beside a box in a top corner; with less room they go below it.
+const BARS_BESIDE_BOX: f32 = 360.0;
+
+/// How far from the window's side the performance box sits: clear of the drawer when it is open
+/// on that side (following its slide), and above the status line in a bottom corner when
+/// `status_below`.
+pub fn stats_inset(corner: crate::setup::Corner, drawer_side: DrawerSide, drawer_shown: f32, status_below: bool) -> (f32, f32) {
     const MARGIN: f32 = STATS_MARGIN;
     let same_side = corner.is_left() == (drawer_side == DrawerSide::Left);
     let side = MARGIN + if same_side { drawer::width() * drawer_shown } else { 0.0 };
-    let vertical = MARGIN + if status_shown && corner == crate::setup::Corner::BottomLeft { 40.0 } else { 0.0 };
+    let vertical = MARGIN + if status_below && !corner.is_top() { 40.0 } else { 0.0 };
     (side, vertical)
 }
 
@@ -2291,7 +2305,7 @@ impl Render for XReveal {
         // there says it instead: see `Overlays::microphone_off`).
         let microphone_off = !self.overlays_in_own_window && self.screen.shows_picture() && permission::access(Privacy::Microphone) == Access::Denied;
         let microphone = microphone_off.then(|| {
-            panel(div().flex().items_center().gap_3()).child("Microphone access is off, so xReveal can't play sound").child(
+            panel(div().min_w_0().flex().items_center().gap_3()).child(div().flex_1().min_w_0().child("Microphone access is off, so xReveal can't play sound")).child(
                 div()
                     .id("open-microphone-settings")
                     .text_color(pal.accent)
@@ -2303,8 +2317,8 @@ impl Render for XReveal {
         });
         let taken_over = self.taken_over.map(|format| {
             let card = self.status.split(" · ").next().unwrap_or("The input").to_owned();
-            panel(div().flex().items_center().gap_3())
-                .child(format!("Another app changed {card} to {}", drawer::readout(format)))
+            panel(div().min_w_0().flex().items_center().gap_3())
+                .child(div().flex_1().min_w_0().child(format!("Another app changed {card} to {}", drawer::readout(format))))
                 .child(
                     div()
                         .id("restore-format")
@@ -2611,6 +2625,8 @@ mod tests {
         assert_eq!(stats_inset(Corner::TopRight, DrawerSide::Right, 0.5, false), (202.0, 12.0), "follows the slide");
         assert_eq!(stats_inset(Corner::TopLeft, DrawerSide::Right, 1.0, false), (12.0, 12.0), "drawer on the other side");
         assert_eq!(stats_inset(Corner::BottomLeft, DrawerSide::Right, 0.0, true), (12.0, 52.0), "above the status line");
+        assert_eq!(stats_inset(Corner::BottomRight, DrawerSide::Left, 0.0, true), (12.0, 52.0), "bottom right, above a status line");
+        assert_eq!(stats_inset(Corner::TopLeft, DrawerSide::Right, 0.0, true), (12.0, 12.0), "a top corner ignores the status line");
     }
 
     #[test]
