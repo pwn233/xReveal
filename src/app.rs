@@ -1547,6 +1547,28 @@ fn screen_event(screen: &Screen) -> String {
     }
 }
 
+/// Where the performance box sits: its corner and its insets from the window's side and top or
+/// bottom (see [`stats_inset`]).
+struct PlacedBox {
+    corner: crate::setup::Corner,
+    side_inset: f32,
+    vertical_inset: f32,
+    stats: StatsBox,
+    view: performance_box::View,
+}
+
+/// A small panel over the picture, as the bars and the status line use.
+fn overlay_panel(pal: theme::Palette, child: Div) -> Div {
+    child.px_2().py_1().rounded(px(8.)).bg(pal.panel).border_1().border_color(pal.line).text_color(pal.text).text_sm()
+}
+
+/// The bars, one under another, as wide as the room they're given. Each bar sits in a row of its
+/// own, where it shrinks to fit and wraps there instead of running under the box (centred in a
+/// column, a bar kept its full width).
+fn bar_column(bars: Vec<AnyElement>) -> Div {
+    div().w_full().min_w_0().flex().flex_col().gap_2().children(bars.into_iter().map(|bar| div().w_full().min_w_0().flex().justify_center().child(bar)))
+}
+
 /// What the crash note's buttons do (docs/spec/v1.md §2.11).
 struct CrashActions {
     /// **Open an issue on GitHub**, after a crash only.
@@ -1631,6 +1653,99 @@ struct Overlays {
 }
 
 impl Overlays {
+    /// The bars at the top centre, one under another when more than one shows: the crash note
+    /// first, then the one-time notice, the microphone, echo and blank picture hints, the colour
+    /// tip, and `extra`. The twin gets only the note (the bars below it can't move it).
+    fn bars(&self, crash: Option<CrashActions>, extra: Vec<AnyElement>, twin: bool) -> Vec<AnyElement> {
+        let pal = theme::palette();
+        let bar = |text: SharedString| overlay_panel(pal, div().min_w_0().max_w(px(BAR_WIDTH))).child(text).into_any_element();
+        let mut bars: Vec<AnyElement> = Vec::new();
+        bars.extend(self.crash.map(|crashed| crash_bar(pal, crashed, crash).when(twin, |d| d.opacity(0.)).into_any_element()));
+        if twin {
+            return bars;
+        }
+        bars.extend(self.notice.clone().map(|n| bar(n.into())));
+        if self.microphone_off {
+            bars.push(bar("Microphone access is off, so xReveal can't play sound. Settings (Tab) › Audio turns it back on.".into()));
+        }
+        if self.echo {
+            bars.push(bar(crate::audio::echo::MUTED_NOTICE.into()));
+        }
+        bars.extend(self.blank_hint.clone().map(|hint| bar(hint.into())));
+        if self.tip {
+            bars.push(bar("Blacks look grey? Open settings (Tab) › Colour and set Range to Limited, or set your console's RGB range to Full.".into()));
+        }
+        bars.extend(extra);
+        bars
+    }
+
+    /// Where the performance box sits, when it's shown.
+    fn placed_box(&self, window: &mut Window) -> Option<PlacedBox> {
+        let (stats, view) = self.stats.clone()?;
+        if self.slide.moving() {
+            window.request_animation_frame();
+        }
+        let shown = 1.0 + self.slide.offset().as_f32() / drawer::width();
+        // At the bottom left the box always keeps clear of where the status line goes; at the
+        // bottom right only while one shows (it's rare, and could reach that far in a narrow
+        // window).
+        let status_below = !self.drawer_open && (stats.corner == crate::setup::Corner::BottomLeft || self.status.is_some());
+        let (side_inset, vertical_inset) = stats_inset(stats.corner, self.side, shown, status_below);
+        Some(PlacedBox { corner: stats.corner, side_inset, vertical_inset, stats, view })
+    }
+
+    /// The performance box itself, not yet placed.
+    fn stats_box(&self, placed: &PlacedBox) -> Div {
+        let (pal, stats) = (theme::palette(), placed.stats);
+        div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .rounded(px(10.))
+            // Its own opacity (Display › Performance box), not the drawer's.
+            .bg(Hsla { a: stats.opacity(), ..pal.panel })
+            .border_1()
+            .border_color(pal.line)
+            .text_xs()
+            .line_height(px(18.))
+            // Its text stays readable over the picture at that opacity.
+            .child(performance_box::render(&placed.view, theme::over_picture(pal, stats.opacity())))
+    }
+
+    /// The top row with the box in a top corner, not yet placed. The box and the bars share the
+    /// top, and never overlap (#114). The row wraps, starting from the box's side: the box, the
+    /// bars' area, then an invisible copy of the box. Wide, all three fit on one line and the bars
+    /// sit centred in the window between the box and its copy. Narrower, the copy wraps away and
+    /// the bars take the room beside the box. When even that is under `BARS_BESIDE_BOX`, the bars
+    /// wrap below the box, across the whole width. `twin`: the box is laid out too, unseen, so the
+    /// note lands where it's drawn.
+    fn top_row(&self, placed: &PlacedBox, bars: Option<Vec<AnyElement>>, twin: bool) -> Div {
+        let area = div().flex_grow(1.).flex_shrink(1.).flex_basis(px(BARS_BESIDE_BOX)).min_w_0().flex().justify_center().children(bars.map(bar_column));
+        // The box keeps its own inset (it slides aside with the drawer on its side).
+        let slid = px(placed.side_inset - STATS_MARGIN);
+        let row = div().flex().flex_wrap().items_start().gap_3();
+        let own = self.stats_box(placed).when(twin, |d| d.invisible());
+        let row = if placed.corner.is_left() { row.child(own.ml(slid)) } else { row.flex_row_reverse().child(own.mr(slid)) };
+        row.child(area).child(self.stats_box(placed).invisible())
+    }
+
+    /// Unseen copies of what sits along the top of the picture (the box in a top corner and the
+    /// bars) and of a box in a bottom corner, laid out in the flow: a screen without a picture
+    /// takes the room between them, so its words and buttons never run under them in a small
+    /// window.
+    fn room(&self, window: &mut Window) -> (Option<AnyElement>, Option<AnyElement>) {
+        let edge = px(STATS_MARGIN);
+        let bars = Some(self.bars(None, Vec::new(), false)).filter(|b| !b.is_empty());
+        let placed = self.placed_box(window);
+        let top = match &placed {
+            Some(placed) if placed.corner.is_top() => Some(div().pt(px(placed.vertical_inset)).px(edge).child(self.top_row(placed, bars, false))),
+            _ => bars.map(|bars| div().pt(edge).px(edge).child(bar_column(bars))),
+        };
+        let bottom = placed.filter(|placed| !placed.corner.is_top()).map(|placed| div().pb(px(placed.vertical_inset)).child(self.stats_box(&placed)));
+        let unseen = |d: Div| d.flex_none().invisible().into_any_element();
+        (top.map(unseen), bottom.map(unseen))
+    }
+
     /// The performance box, the bars at the top centre (the crash note first, then the one-time
     /// notice, the echo and blank picture hints, the colour tip, and `extra` from the main window),
     /// the one-line status and the edge handle. `crash` makes the crash note's buttons work.
@@ -1639,8 +1754,6 @@ impl Overlays {
     /// visible one, so the main window takes its clicks (Windows; like What's new's twin).
     fn render(&self, window: &mut Window, crash: Option<CrashActions>, extra: Vec<AnyElement>, twin: bool) -> Vec<AnyElement> {
         let pal = theme::palette();
-        let panel = |child: Div| child.px_2().py_1().rounded(px(8.)).bg(pal.panel).border_1().border_color(pal.line).text_color(pal.text).text_sm();
-        let bar = |text: SharedString| panel(div().min_w_0().max_w(px(BAR_WIDTH))).child(text).into_any_element();
         let side = self.side;
         let mut out = Vec::new();
         if twin && self.crash.is_none() {
@@ -1651,80 +1764,20 @@ impl Overlays {
             out.push(crate::whats_new::dialog(pal, &crate::whats_new::notes(), scroll, None));
         }
         if let Some(status) = self.status.clone().filter(|_| !twin) {
-            out.push(panel(div()).child(status).into_any_element());
+            out.push(overlay_panel(pal, div()).child(status).into_any_element());
         }
-        // The bars at the top centre, one under another when more than one shows.
-        let mut bars: Vec<AnyElement> = Vec::new();
-        bars.extend(self.crash.map(|crashed| crash_bar(pal, crashed, crash).when(twin, |d| d.opacity(0.)).into_any_element()));
-        // The twin needs only the note: the bars below it can't move it.
-        if !twin {
-            bars.extend(self.notice.clone().map(|n| bar(n.into())));
-            if self.microphone_off {
-                bars.push(bar("Microphone access is off, so xReveal can't play sound. Settings (Tab) › Audio turns it back on.".into()));
-            }
-            if self.echo {
-                bars.push(bar(crate::audio::echo::MUTED_NOTICE.into()));
-            }
-            bars.extend(self.blank_hint.clone().map(|hint| bar(hint.into())));
-            if self.tip {
-                bars.push(bar("Blacks look grey? Open settings (Tab) › Colour and set Range to Limited, or set your console's RGB range to Full.".into()));
-            }
-            bars.extend(extra);
-        }
-        // As wide as the room it's given. Each bar sits in a row of its own, where it shrinks to
-        // fit and wraps there instead of running under the box (centred in a column, a bar kept
-        // its full width).
-        let bar_column = |bars: Vec<AnyElement>| {
-            div().w_full().min_w_0().flex().flex_col().gap_2().children(bars.into_iter().map(|bar| div().w_full().min_w_0().flex().justify_center().child(bar)))
-        };
-        let mut bars = Some(bars).filter(|b| !b.is_empty());
-        if let Some((stats, view)) = self.stats.clone() {
-            if self.slide.moving() {
-                window.request_animation_frame();
-            }
-            let shown = 1.0 + self.slide.offset().as_f32() / drawer::width();
-            // At the bottom left the box always keeps clear of where the status line goes; at the
-            // bottom right only while one shows (it's rare, and could reach that far in a narrow
-            // window).
-            let status_below = !self.drawer_open && (stats.corner == crate::setup::Corner::BottomLeft || self.status.is_some());
-            let (side_inset, vertical_inset) = stats_inset(stats.corner, side, shown, status_below);
-            let corner = stats.corner;
-            let stats_box = || div()
-                .flex_none()
-                .px_3()
-                .py_2()
-                .rounded(px(10.))
-                // Its own opacity (Display › Performance box), not the drawer's.
-                .bg(Hsla { a: stats.opacity(), ..pal.panel })
-                .border_1()
-                .border_color(pal.line)
-                .text_xs()
-                .line_height(px(18.))
-                // Its text stays readable over the picture at that opacity.
-                .child(performance_box::render(&view, theme::over_picture(pal, stats.opacity())));
-            if corner.is_top() {
-                // In a top corner the box and the bars share the top, and never overlap (#114). The
-                // row wraps, starting from the box's side: the box, the bars' area, then an
-                // invisible copy of the box. Wide, all three fit on one line and the bars sit
-                // centred in the window between the box and its copy. Narrower, the copy wraps away
-                // and the bars take the room beside the box. When even that is under
-                // `BARS_BESIDE_BOX`, the bars wrap below the box, across the whole width.
-                let area = div().flex_grow(1.).flex_shrink(1.).flex_basis(px(BARS_BESIDE_BOX)).min_w_0().flex().justify_center().children(bars.take().map(bar_column));
-                // The box keeps its own inset (it slides aside with the drawer on its side).
-                let slid = px(side_inset - STATS_MARGIN);
-                let row = div().absolute().top(px(vertical_inset)).left(px(STATS_MARGIN)).right(px(STATS_MARGIN)).flex().flex_wrap().items_start().gap_3();
-                let copy = stats_box().invisible();
-                // The twin lays the box out too, unseen, so the note lands where it's drawn.
-                let own = stats_box().when(twin, |d| d.invisible());
-                let row = if corner.is_left() { row.child(own.ml(slid)) } else { row.flex_row_reverse().child(own.mr(slid)) };
-                out.push(row.child(area).child(copy).into_any_element());
+        let mut bars = Some(self.bars(crash, extra, twin)).filter(|b| !b.is_empty());
+        if let Some(placed) = self.placed_box(window) {
+            if placed.corner.is_top() {
+                let row = self.top_row(&placed, bars.take(), twin);
+                out.push(row.absolute().top(px(placed.vertical_inset)).left(px(STATS_MARGIN)).right(px(STATS_MARGIN)).into_any_element());
             } else if !twin {
                 out.push(
-                    stats_box()
+                    self.stats_box(&placed)
                         .absolute()
-                        .when(corner.is_left(), |d| d.left(px(side_inset)))
-                        .when(!corner.is_left(), |d| d.right(px(side_inset)))
-                        .bottom(px(vertical_inset))
+                        .when(placed.corner.is_left(), |d| d.left(px(placed.side_inset)))
+                        .when(!placed.corner.is_left(), |d| d.right(px(placed.side_inset)))
+                        .bottom(px(placed.vertical_inset))
                         .into_any_element(),
                 );
             }
@@ -2300,7 +2353,12 @@ impl Render for XReveal {
         let screen_palette = theme::palette_for(&crate::setup::Look { theme: crate::setup::ThemeChoice::Dark, ..self.store.setup.look }, true);
         let backdrop = self.screen.backdrop();
         let actions = self.screen_actions(cx);
-        let screen = self.screen.render(screen_palette, &actions);
+        // A screen without a picture sits between what the overlays show along the top and in a
+        // bottom corner, so its words and buttons never run under them in a small window.
+        let screen = self.screen.render(screen_palette, &actions).map(|screen| {
+            let (top, bottom) = self.overlays().room(window);
+            div().absolute().inset_0().flex().flex_col().children(top).child(div().relative().flex_1().min_h_0().child(screen)).children(bottom).into_any_element()
+        });
         // Microphone access turned off, with a link (where the overlays have their own window, a bar
         // there says it instead: see `Overlays::microphone_off`).
         let microphone_off = !self.overlays_in_own_window && self.screen.shows_picture() && permission::access(Privacy::Microphone) == Access::Denied;
