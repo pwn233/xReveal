@@ -1689,7 +1689,8 @@ impl Overlays {
                 .border_color(pal.line)
                 .text_xs()
                 .line_height(px(18.))
-                .child(performance_box::render(&view, pal));
+                // Its text stays readable over the picture at that opacity.
+                .child(performance_box::render(&view, theme::over_picture(pal, stats.opacity())));
             if corner.is_top() {
                 // In a top corner the box and the bars share the top row, with an invisible copy of
                 // the box on the other side: the bars stay centred in the window and never run
