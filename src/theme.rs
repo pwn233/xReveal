@@ -90,20 +90,22 @@ fn mix(a: Hsla, b: Hsla, t: f32) -> Hsla {
     Rgba { r: at(a.r, b.r), g: at(a.g, b.g), b: at(a.b, b.b), a: 1.0 }.into()
 }
 
-/// What a panel at `opacity` looks like over the picture's worst case for it: black behind a light
-/// panel, white behind a dark one.
-pub(crate) fn panel_over_picture(pal: &Palette, opacity: f32) -> Hsla {
-    let behind = if pal.dark { hex(0xffffff) } else { hex(0x000000) };
-    mix(behind, Hsla { a: 1.0, ..pal.panel }, opacity.clamp(0.0, 1.0))
+/// What a light panel at `opacity` looks like over the darkest picture.
+pub(crate) fn panel_over_black(pal: &Palette, opacity: f32) -> Hsla {
+    mix(hex(0x000000), Hsla { a: 1.0, ..pal.panel }, opacity.clamp(0.0, 1.0))
 }
 
 /// The palette for something drawn over the picture on a panel at `opacity`, such as the
-/// performance box (#262): muted text moves toward the text colour until it keeps 4.5:1 against
-/// the panel over the picture's worst case, or becomes the text colour where even that can't (a
-/// box let down to 0.2). In the light theme at 0.7, muted text over black otherwise read at about
-/// 2.3:1.
+/// performance box (#262). In the light theme, muted text moves toward the text colour until it
+/// keeps 4.5:1 against the panel over a black picture, or becomes the text colour where even that
+/// can't (a box let down toward 0.2): at 0.7 over black, muted text otherwise read at about 2.3:1.
+/// The dark theme keeps its muted, so its labels stay dimmer than the values; over a dark picture
+/// they read as they are.
 pub fn over_picture(pal: Palette, opacity: f32) -> Palette {
-    let seen = panel_over_picture(&pal, opacity);
+    if pal.dark {
+        return pal;
+    }
+    let seen = panel_over_black(&pal, opacity);
     if contrast(pal.muted, seen) >= 4.5 {
         return pal;
     }
@@ -325,25 +327,26 @@ impl AssetSource for AppAssets {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{Accent, Hsla, Look, ThemeChoice, contrast, over_picture, palette_for, panel_over_picture};
+    use super::{Accent, Hsla, Look, ThemeChoice, contrast, over_picture, palette_for, panel_over_black};
 
     #[test]
-    fn text_over_the_picture_stays_readable_at_any_box_opacity() {
-        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
-            let p = palette_for(&Look { theme, ..Look::default() }, true);
-            for tenths in 2..=10 {
-                let opacity = tenths as f32 / 10.0;
-                let (boxed, seen) = (over_picture(p, opacity), panel_over_picture(&p, opacity));
-                let (ratio, best) = (contrast(boxed.muted, seen), contrast(p.text, seen));
-                assert!(ratio >= 4.5_f32.min(best) - 1e-3, "{theme:?} muted at {opacity}: {ratio:.2}, text {best:.2}");
-                assert!(contrast(boxed.text, seen) >= contrast(boxed.muted, seen), "{theme:?} at {opacity}: text stays the stronger");
-            }
-            // Opaque, nothing changes: muted already reads at 4.5:1 on its own panel.
-            assert_eq!(over_picture(p, 1.0).muted, p.muted, "{theme:?}");
+    fn light_text_over_the_picture_stays_readable_at_any_box_opacity() {
+        let p = palette_for(&Look { theme: ThemeChoice::Light, ..Look::default() }, true);
+        for tenths in 2..=10 {
+            let opacity = tenths as f32 / 10.0;
+            let (boxed, seen) = (over_picture(p, opacity), panel_over_black(&p, opacity));
+            let (ratio, best) = (contrast(boxed.muted, seen), contrast(p.text, seen));
+            assert!(ratio >= 4.5_f32.min(best) - 1e-3, "muted at {opacity}: {ratio:.2}, text {best:.2}");
+            assert!(contrast(boxed.text, seen) >= contrast(boxed.muted, seen), "at {opacity}: text stays the stronger");
         }
+        // Opaque, nothing changes: muted already reads at 4.5:1 on its own panel.
+        assert_eq!(over_picture(p, 1.0).muted, p.muted);
+        // The dark theme keeps its muted at any opacity.
+        let dark = palette_for(&Look { theme: ThemeChoice::Dark, ..Look::default() }, true);
+        assert_eq!(over_picture(dark, 0.7), dark);
         // The case seen on the M3: light theme, 0.7, over black.
-        let light = palette_for(&Look { theme: ThemeChoice::Light, ..Look::default() }, true);
-        let seen = panel_over_picture(&light, 0.7);
+        let light = p;
+        let seen = panel_over_black(&light, 0.7);
         assert!(contrast(light.muted, seen) < 3.0, "the old muted was hard to read");
         assert!(contrast(over_picture(light, 0.7).muted, seen) >= 4.5);
     }
