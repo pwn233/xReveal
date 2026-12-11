@@ -189,6 +189,22 @@ struct Generator<'s> {
     /// The last frame shown as with it Off, until the GPU is done with it.
     in_flight: Option<InFlight>,
     reported: bool,
+    /// Which of `Sized`'s two field slots the blend reads, and the pre-pass already run for the
+    /// next new game frame waiting, into the other.
+    field: usize,
+    ahead: Option<Ahead>,
+}
+
+/// A pre-pass run ahead, after a refresh's draw, for the next new game frame waiting (#265): on the
+/// refresh that takes it in, the pre-pass and the blend together took the GPU 7–12 ms of the
+/// 8.3 ms refresh on the M3, and the picture reached the screen a refresh later. It records which
+/// frame (its capture time), the field slot it filled and whether it made a field, and the
+/// pyramid, block-field and history state from before it, to go back to if the frame is skipped.
+struct Ahead {
+    capture: f64,
+    field: usize,
+    flow_valid: bool,
+    before: (usize, usize, bool),
 }
 
 /// Runs Frame generation until it turns Off or the slot closes.
@@ -256,6 +272,8 @@ impl<'s> Generator<'s> {
             link: Pacer::default(),
             in_flight: None,
             reported: false,
+            field: 0,
+            ahead: None,
         }
     }
 
@@ -309,7 +327,8 @@ impl<'s> Generator<'s> {
                 if reset.last_real_frame
                     && let Some(update) = self.link.wait(r, 0.1).and_then(|_| drawable(r))
                 {
-                    self.draw(r, shared, &update, 1.0, None, &[])?;
+                    let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
+                    self.draw(r, shared, command_buffer, &update, 1.0, &[])?;
                 }
                 self.schedule.drop_history();
             }
@@ -345,10 +364,16 @@ impl<'s> Generator<'s> {
         }
 
         let tick = self.schedule.refresh(now, shared);
-        let take_in = tick.take_in.map(|next| self.take_in(r, next)).transpose()?;
+        let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
+        if let Some(next) = tick.take_in {
+            self.take_in(r, &command_buffer, next)?;
+        }
         // Each real frame is timed to when its own moment is on screen.
         let on_screen = self.schedule.shown(tick.moment, tick.new_picture);
-        self.draw(r, shared, &update, tick.phase, take_in, &on_screen)?;
+        self.draw(r, shared, command_buffer, &update, tick.phase, &on_screen)?;
+        // The next frame's pre-pass now, after this refresh's picture, so the refresh that takes it
+        // in only blends.
+        self.pre_pass_ahead(r)?;
         Ok(false)
     }
 
@@ -380,36 +405,92 @@ impl<'s> Generator<'s> {
     }
 
     /// A new game frame becomes B: B's planes become A's, the old A's are kept for the next copy.
-    /// Returns its info, for the pre-pass this refresh encodes before drawing.
-    fn take_in(&mut self, r: &Renderer, next: Waiting<Owned>) -> Result<FrameInfo, String> {
-        let Waiting { planes, info, .. } = next;
-        if let Some(old_a) = std::mem::replace(&mut self.a_planes, self.b_planes.replace(planes)) {
-            self.schedule.give_back(old_a);
-        }
+    /// Its pre-pass was usually run ahead; if not (it came in on this refresh, or a new size), it's
+    /// encoded into `command_buffer` before the blend.
+    fn take_in(&mut self, r: &Renderer, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, next: Waiting<Owned>) -> Result<(), String> {
+        let Waiting { planes, info, real } = next;
         let (w, h) = (info.width, info.height);
         if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
             self.sized = None;
             self.sized = Some(Sized::new(&r.target.device, w, h)?);
             self.schedule.field_history = false;
+            self.ahead = None;
         }
-        self.lum_b = 1 - self.lum_b;
-        Ok(info)
+        let ahead = match self.ahead.take() {
+            Some(ahead) if ahead.capture == real.stamps.capture => ahead,
+            skipped => {
+                if let Some(skipped) = skipped {
+                    self.undo(skipped);
+                }
+                // B is still the old one here: it becomes A.
+                let pair = self.schedule.has_pair();
+                self.run_pre_pass(command_buffer, &planes, info, real.stamps.capture, pair)?
+            }
+        };
+        self.field = ahead.field;
+        self.schedule.flow_valid = ahead.flow_valid;
+        if let Some(old_a) = std::mem::replace(&mut self.a_planes, self.b_planes.replace(planes)) {
+            self.schedule.give_back(old_a);
+        }
+        Ok(())
     }
 
-    /// One refresh's command buffer: the pre-pass when a new B came in (`take_in`), then the video
+    /// The pre-pass for `planes` (a new game frame about to become B) into the field slot the blend
+    /// isn't reading: its luma pyramid, and the field from the current B when `pair`.
+    fn run_pre_pass(&mut self, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, planes: &Owned, info: FrameInfo, capture: f64, pair: bool) -> Result<Ahead, String> {
+        let sized = self.sized.as_ref().ok_or("no pre-pass textures")?;
+        let before = (self.lum_b, self.block_cur, self.schedule.field_history);
+        let (lum_b, field) = (1 - self.lum_b, 1 - self.field);
+        let pair = pair.then_some((self.block_cur, self.schedule.field_history));
+        let flow_valid = pre_pass(self.shaders, command_buffer, sized, lum_b, [&planes.planes[0], &planes.planes[1]], info, pair, field)?;
+        self.lum_b = lum_b;
+        if flow_valid {
+            self.block_cur = 1 - self.block_cur;
+            self.schedule.field_history = true;
+        }
+        Ok(Ahead { capture, field, flow_valid, before })
+    }
+
+    /// A frame pre-passed ahead was skipped or dropped: the pyramid and block-field slots go back
+    /// to where they were (its field slot is simply written again). History dropped since stays
+    /// dropped.
+    fn undo(&mut self, skipped: Ahead) {
+        let (lum_b, block_cur, field_history) = skipped.before;
+        self.lum_b = lum_b;
+        self.block_cur = block_cur;
+        self.schedule.field_history = field_history && self.schedule.field_history;
+    }
+
+    /// Runs the next waiting frame's pre-pass in a command buffer of its own, unless it has run.
+    fn pre_pass_ahead(&mut self, r: &Renderer) -> Result<(), String> {
+        let Some(next) = self.schedule.next_waiting() else { return Ok(()) };
+        let capture = next.real.stamps.capture;
+        if self.ahead.as_ref().is_some_and(|ahead| ahead.capture == capture) {
+            return Ok(());
+        }
+        // A new size gets its textures when it's taken in.
+        if self.sized.as_ref().map(|s| s.key) != Some((next.info.width, next.info.height)) {
+            return Ok(());
+        }
+        let (planes, info) = (Owned { planes: next.planes.planes.clone(), key: next.planes.key }, next.info);
+        if let Some(skipped) = self.ahead.take() {
+            self.undo(skipped);
+        }
+        let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
+        // The current B becomes A when this frame is taken in.
+        let pair = self.schedule.has_b();
+        self.ahead = Some(self.run_pre_pass(&command_buffer, &planes, info, capture, pair)?);
+        let shared = r.shared.clone();
+        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| record_gpu_time(&shared, unsafe { done.as_ref() }));
+        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        command_buffer.commit();
+        Ok(())
+    }
+
+    /// One refresh's command buffer (with B's pre-pass in it if it wasn't run ahead): the video
     /// pass's blend mode at `phase` between A and B into the link's drawable, presented; the real
     /// frames in `on_screen` are timed to when it reaches the screen.
-    fn draw(&mut self, r: &Renderer, shared: &Arc<VideoShared>, update: &Update, phase: f64, take_in: Option<FrameInfo>, on_screen: &[Stamps]) -> Result<(), String> {
-        let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
-        if let (Some(info), Some(sized), Some(b)) = (take_in, self.sized.as_ref(), self.b_planes.as_ref()) {
-            let pair = self.schedule.has_pair().then_some((self.block_cur, self.schedule.field_history));
-            let flow_valid = pre_pass(self.shaders, &command_buffer, sized, self.lum_b, [&b.planes[0], &b.planes[1]], info, pair)?;
-            self.schedule.flow_valid = flow_valid;
-            if flow_valid {
-                self.block_cur = 1 - self.block_cur;
-                self.schedule.field_history = true;
-            }
-        }
+    fn draw(&mut self, r: &Renderer, shared: &Arc<VideoShared>, command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>, update: &Update, phase: f64, on_screen: &[Stamps]) -> Result<(), String> {
         let target = update.drawable.texture();
         match (self.schedule.info(), self.b_planes.as_ref(), self.sized.as_ref()) {
             (Some(info), Some(b), Some(sized)) => {
@@ -418,7 +499,7 @@ impl<'s> Generator<'s> {
                 let pair = self.schedule.has_pair();
                 let a = if pair { self.a_planes.as_ref().unwrap_or(b) } else { b };
                 let phase = if pair { phase } else { 1.0 };
-                blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, phase, self.schedule.flow_valid)?;
+                blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, self.field, phase, self.schedule.flow_valid)?;
             }
             _ => return Ok(()),
         }

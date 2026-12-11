@@ -120,10 +120,10 @@ pub(super) struct Sized {
     flow: [Tex; LEVELS],
     /// This pair's block field after the median, and last pair's (a candidate for this one).
     block: [Tex; 2],
-    /// This pair's per-pixel field, at half res.
-    dense: Tex,
-    /// Mean A, mean B, mean |A − B|, mean block residual.
-    global: Tex,
+    /// A pair's per-pixel field, at half res, and its mean A, mean B, mean |A − B| and mean block
+    /// residual: two of each, so the next pair's pre-pass can run while this pair still draws.
+    dense: [Tex; 2],
+    global: [Tex; 2],
 }
 
 impl Sized {
@@ -147,8 +147,8 @@ impl Sized {
             lum: [levels(&luma)?, levels(&luma)?],
             flow: levels(&|w: u32, h: u32| field(w.div_ceil(8), h.div_ceil(8)))?,
             block: [field(bw, bh)?, field(bw, bh)?],
-            dense: field(sizes[0].0, sizes[0].1)?,
-            global: tex(device, 1, 1, MTLPixelFormat::RGBA32Float)?,
+            dense: [field(sizes[0].0, sizes[0].1)?, field(sizes[0].0, sizes[0].1)?],
+            global: [tex(device, 1, 1, MTLPixelFormat::RGBA32Float)?, tex(device, 1, 1, MTLPixelFormat::RGBA32Float)?],
         })
     }
 }
@@ -165,8 +165,8 @@ const OUT_GLOBAL: usize = 7;
 
 /// The motion pre-pass (ADR 0003): B's half-res luma pyramid from its own first plane into
 /// `sized.lum[lum_b]`, then, when there's a pair (`pair`: which block field is last pair's, and
-/// whether it holds one), the motion field from A (the other pyramid) to B. Returns whether a field
-/// was made. Each kernel runs as a tile dispatch in a render pass of its own, so each sees the
+/// whether it holds one), the motion field from A (the other pyramid) to B, into field slot `field`.
+/// Returns whether a field was made. Each kernel runs as a tile dispatch in a render pass of its own, so each sees the
 /// writes of the one before.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pre_pass(
@@ -177,6 +177,7 @@ pub(super) fn pre_pass(
     b: [&Texture; 2],
     info: FrameInfo,
     pair: Option<(usize, bool)>,
+    field: usize,
 ) -> Result<bool, String> {
     let (lb, la) = (&sized.lum[lum_b], &sized.lum[1 - lum_b]);
     let l0 = [lb[0].w as f32, lb[0].h as f32, 0.0, 0.0];
@@ -203,7 +204,7 @@ pub(super) fn pre_pass(
     let history = has_last.then_some(&sized.block[last]);
     // A texture for the slots a pass doesn't read (the coarsest level has no parent, and there may
     // be no history): the dense field, which the motion search never touches.
-    let unused = &*sized.dense.texture;
+    let unused = &*sized.dense[field].texture;
     for k in (0..LEVELS).rev() {
         let coarsest = k == LEVELS - 1;
         let f = &sized.flow[k];
@@ -232,7 +233,7 @@ pub(super) fn pre_pass(
         &sh.select,
         [[la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
         &[(LUM_A, &*la[0].texture), (LUM_B, &*lb[0].texture), (PARENT, &*out.texture)],
-        (OUT_FLOW, &sized.dense),
+        (OUT_FLOW, &sized.dense[field]),
         (la[0].w.div_ceil(8), la[0].h.div_ceil(8)),
     )?;
     let top = LEVELS - 1;
@@ -241,7 +242,7 @@ pub(super) fn pre_pass(
         &sh.global,
         [[1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [1.0, 0.0, 0.0, 0.0], [0.0; 4]],
         &[(LUM_A, &*la[top].texture), (LUM_B, &*lb[top].texture), (PARENT, &*out.texture)],
-        (OUT_GLOBAL, &sized.global),
+        (OUT_GLOBAL, &sized.global[field]),
         (1, 1),
     )?;
     Ok(true)
@@ -301,6 +302,7 @@ pub(super) fn blend(
     a: [&Texture; 2],
     b: [&Texture; 2],
     sized: &Sized,
+    field: usize,
     phase: f64,
     flow_valid: bool,
 ) -> Result<(), String> {
@@ -317,7 +319,7 @@ pub(super) fn blend(
     encoder.setRenderPipelineState(&sh.blend);
     encoder.setViewport(MTLViewport { originX: vp.x, originY: vp.y, width: vp.width, height: vp.height, znear: 0.0, zfar: 1.0 });
     unsafe {
-        let textures: [&ProtocolObject<dyn MTLTexture>; 6] = [b[0], b[1], a[0], a[1], &*sized.dense.texture, &*sized.global.texture];
+        let textures: [&ProtocolObject<dyn MTLTexture>; 6] = [b[0], b[1], a[0], a[1], &*sized.dense[field].texture, &*sized.global[field].texture];
         for (slot, texture) in textures.into_iter().enumerate() {
             encoder.setFragmentTexture_atIndex(Some(texture), slot);
         }
@@ -459,16 +461,24 @@ mod gpu_tests {
         }
 
         fn pre(&self, lum_b: usize, b: &Planes, pair: Option<(usize, bool)>) -> bool {
+            self.pre_into(lum_b, b, pair, 0)
+        }
+
+        fn pre_into(&self, lum_b: usize, b: &Planes, pair: Option<(usize, bool)>, field: usize) -> bool {
             let command_buffer = self.pass.queue.commandBuffer().expect("command buffer");
-            let made = pre_pass(&self.shaders, &command_buffer, &self.sized, lum_b, [&b[0], &b[1]], self.info, pair).unwrap();
+            let made = pre_pass(&self.shaders, &command_buffer, &self.sized, lum_b, [&b[0], &b[1]], self.info, pair, field).unwrap();
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
             made
         }
 
         fn at(&self, a: &Planes, b: &Planes, phase: f64, flow: bool) -> Vec<f32> {
+            self.at_from(a, b, 0, phase, flow)
+        }
+
+        fn at_from(&self, a: &Planes, b: &Planes, field: usize, phase: f64, flow: bool) -> Vec<f32> {
             let command_buffer = self.pass.queue.commandBuffer().expect("command buffer");
-            blend(&self.shaders, &self.pass, &command_buffer, &self.out, &self.plan, [&a[0], &a[1]], [&b[0], &b[1]], &self.sized, phase, flow).unwrap();
+            blend(&self.shaders, &self.pass, &command_buffer, &self.out, &self.plan, [&a[0], &a[1]], [&b[0], &b[1]], &self.sized, field, phase, flow).unwrap();
             finish(&self.device, &command_buffer, &self.out)
         }
     }
@@ -493,6 +503,25 @@ mod gpu_tests {
         let hud: f32 = (2..10).map(|row| (flow[row * W as usize + 60] - real_middle[row * W as usize + 60]).abs()).sum();
         eprintln!("hud: {hud}");
         assert!(hud < 8.0, "{hud}");
+    }
+
+    #[test]
+    fn the_next_pairs_pre_pass_leaves_this_pairs_picture_alone() {
+        // Run ahead (#265): while A → B still draws from field slot 0, B → C's pre-pass fills
+        // slot 1, and the next refresh draws from it.
+        let rig = setup();
+        let (a, b, c) = (planes(&rig.device, &picture(80)), planes(&rig.device, &picture(88)), planes(&rig.device, &picture(96)));
+        assert!(!rig.pre(0, &a, None));
+        assert!(rig.pre(1, &b, Some((0, false))));
+        let before = rig.at_from(&a, &b, 0, 0.5, true);
+        assert!(rig.pre_into(0, &c, Some((1, true)), 1), "B → C, with A → B's block field as history");
+        let after = rig.at_from(&a, &b, 0, 0.5, true);
+        assert_eq!(mean_diff(&before, &after), 0.0, "A → B's picture is untouched");
+        let (real_b, real_c) = (rig.today(&b), rig.today(&c));
+        let (between, middle) = (rig.at_from(&b, &c, 1, 0.5, true), rig.today(&planes(&rig.device, &picture(92))));
+        assert!(mean_diff(&rig.at_from(&b, &c, 1, 1.0, true), &real_c) < 0.01 && mean_diff(&rig.at_from(&b, &c, 1, 0.0, true), &real_b) < 0.01);
+        let plain = rig.at_from(&b, &c, 1, 0.5, false);
+        assert!(mean_diff(&between, &middle) < mean_diff(&plain, &middle) * 0.35, "B → C's field is in slot 1");
     }
 
     /// NV12 planes: a fine, busy texture (leaves, gravel) panned by `pan`, behind a 64×64
@@ -643,7 +672,7 @@ mod gpu_tests {
         };
         let run = |frame: &Planes, lum_b: usize, pair: Option<(usize, bool)>| {
             let command_buffer = pass.queue.commandBuffer().expect("command buffer");
-            pre_pass(&shaders, &command_buffer, &sized, lum_b, [&frame[0], &frame[1]], info, pair).expect("pre-pass");
+            pre_pass(&shaders, &command_buffer, &sized, lum_b, [&frame[0], &frame[1]], info, pair, 0).expect("pre-pass");
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
             (command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0
@@ -669,7 +698,7 @@ mod gpu_tests {
         let mut times = Vec::new();
         for _ in 0..120 {
             let command_buffer = pass.queue.commandBuffer().expect("command buffer");
-            blend(&shaders, &pass, &command_buffer, &target, &plan, [&a[0], &a[1]], [&b[0], &b[1]], &sized, 0.5, true).expect("blend");
+            blend(&shaders, &pass, &command_buffer, &target, &plan, [&a[0], &a[1]], [&b[0], &b[1]], &sized, 0, 0.5, true).expect("blend");
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
             times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0);
