@@ -351,6 +351,11 @@ impl<P, F: Timed> Schedule<P, F> {
         !self.waiting.is_empty()
     }
 
+    /// The new game frame due to be taken in next, if one is waiting.
+    pub fn next_waiting(&self) -> Option<&Waiting<P>> {
+        self.waiting.front()
+    }
+
     /// A capture from the slot, taken at `now`. For a new game frame, returns its stamps and moment
     /// and the planes to put it in (a set to reuse, when there is one); the renderer fills them and
     /// hands them back with [`Schedule::push_waiting`]. A repeat goes.
