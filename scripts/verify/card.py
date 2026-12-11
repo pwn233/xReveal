@@ -79,6 +79,8 @@ DUMPS = os.path.join(os.environ.get("LOCALAPPDATA", ""), "CrashDumps")
 # top level. On Windows [window] is the client size: 1695×935 is #194's 1711×974 window (#214).
 CARD_VALUES = [
     ("", "window-mode", '"windowed"'),
+    # Frame generation Off: the card's budgets and baselines are Off's (#265).
+    ("", "frame-generation", "false"),
     ("", "sound-skipped", "false"),
     ("window", "width", "1695.0" if WIN else "1280.0"),
     ("window", "height", "935.0" if WIN else "855.0"),
