@@ -24,6 +24,25 @@ const ENOUGH: f64 = 0.8;
 /// A rate makes at most its own count of new frames; this much over it allows for the window's
 /// edges.
 const TOO_MANY: f64 = 1.03;
+/// Rates this close to the capture rate aren't offered: 48 fps in a 50 fps capture is one repeat in
+/// 25 captures, which can't be told from every capture being new. Offered, a 60 fps game at 1080p50
+/// locked to 48 whenever two captures in 2.5 s read as repeats (#286).
+const NEAR_CAPTURE: f64 = 0.95;
+/// A lock below the capture rate stays while no more than this share of its pattern's gaps (the
+/// captures where it makes no new game frame) hold a new frame anyway… A 30 fps game whose repeats
+/// read as new for a moment (a quarter of them for 2 s, say) no longer flips the lock to 60, while
+/// a faster game fills every gap (#286).
+const STAY_GAPS: f64 = 0.3;
+/// …and it makes at least this share of the rate's own count of new frames: a game that really
+/// slows from 48 to 30 makes too few for 48.
+const STAY_FEW: f64 = 0.85;
+/// A different rate replaces the lock only once every verdict has said so for this long: a moment
+/// that fits another rate doesn't change the lock, and each change costs the hold's settling (#286).
+pub const DWELL: f64 = 0.5;
+/// …and the capture rate only after this long. Repeats read as new only ever add new frames, so a
+/// noisy stretch looks like a game as fast as the capture, never like another standard rate. That
+/// shows in the window at once, so a real change to it still locks again within about 3 s.
+pub const DWELL_EVERY_CAPTURE: f64 = 2.0;
 
 /// The coarse luma grid the repeat test compares (columns, rows).
 pub const GRID: (usize, usize) = (96, 54);
@@ -95,67 +114,143 @@ pub enum Verdict {
     Keep,
 }
 
+/// Whether a `q`-to-one pattern at `phase` starts a new game frame at capture `k`.
+fn starts(k: f64, q: f64, phase: f64) -> bool {
+    (k * q + phase).floor() - ((k - 1.0) * q + phase).floor() >= 1.0
+}
+
+/// The phases a pattern is tried at.
+fn phases() -> impl Iterator<Item = f64> {
+    (0..50).map(|j| j as f64 / 50.0)
+}
+
+/// `slots` (each new frame's capture number) split where the game missed a frame, with the
+/// captures each part covers: a missed frame lets the pattern start again at another phase. A
+/// 30 fps game in a 60 fps capture that now and then takes 50 ms over a frame moves its later
+/// frames over by one capture; tried at one phase over the window, half of them sat in the gaps,
+/// the window read as unsteady, and the lock went to 60 for up to 46 s at a time (#286).
+fn runs(slots: &[f64], captures: usize, q: f64) -> Vec<(std::ops::Range<usize>, &[f64])> {
+    // The pattern's own spacing is at most this many captures; anything longer is a miss. (The
+    // measured capture rate is a touch off, so 30 in 60 is 2.001 to one, not 2.)
+    let longest = (1.0 / q - 0.05).ceil() + 0.5;
+    let mut runs = Vec::new();
+    let (mut from, mut capture) = (0, 0);
+    for i in 1..=slots.len() {
+        if i == slots.len() || slots[i] - slots[i - 1] > longest {
+            let to = if i == slots.len() { captures } else { slots[i] as usize };
+            runs.push((capture..to.max(capture), &slots[from..i]));
+            (from, capture) = (i, to.max(capture));
+        }
+    }
+    runs
+}
+
 /// The share of `slots` (each new frame's capture number) that land where a `q`-to-one pattern
-/// starts a new game frame, at its best phase.
+/// starts a new game frame, at the best phase for each run between missed frames ([`runs`]).
 fn fit(slots: &[f64], q: f64) -> f64 {
     if slots.is_empty() {
         return 0.0;
     }
-    (0..50)
-        .map(|j| {
-            let phase = j as f64 / 50.0;
-            slots.iter().filter(|k| ((*k * q + phase).floor() - ((*k - 1.0) * q + phase).floor()) >= 1.0).count()
-        })
-        .max()
-        .unwrap_or(0) as f64
-        / slots.len() as f64
+    let on: usize = runs(slots, 0, q).iter().map(|(_, run)| phases().map(|phase| run.iter().filter(|k| starts(**k, q, phase)).count()).max().unwrap_or(0)).sum();
+    on as f64 / slots.len() as f64
 }
 
-/// The Game frame rate from where new frames land among the captures (§3.3): the lowest standard
-/// rate whose capture pattern holds [`LOCK_FIT`] of the new frames, judged only with enough new
-/// frames to tell. When enough came and no rate fits, the capture rate. `captures` are every
-/// capture's time and `news` the new frames' times, both oldest first and within the window.
-pub fn judge(captures: &[f64], news: &[f64]) -> Verdict {
-    let (Some(&first), Some(&last)) = (captures.first(), captures.last()) else { return Verdict::Keep };
-    if captures.len() < 20 || last - first < LOCK_WINDOW * 0.95 {
-        return Verdict::Keep;
-    }
-    // A stall (the card or the console held frames back for a moment) says nothing about the
-    // game's cadence: it threw the captures' spacing off and locked to "29 fps" for a few
-    // seconds, with a second of no generation each way (#265). Keep the lock until it's out of
-    // the window.
-    let mut gaps: Vec<f64> = captures.windows(2).map(|w| w[1] - w[0]).collect();
-    gaps.sort_by(f64::total_cmp);
-    let typical = gaps[gaps.len() / 2];
-    if gaps.last().is_some_and(|g| *g > STALL * typical) {
-        return Verdict::Keep;
-    }
-    let interval = (last - first) / (captures.len() - 1) as f64;
-    let capture_rate = 1.0 / interval;
-    let span = last - first + interval;
-    let slots: Vec<f64> = news.iter().filter(|t| **t >= first - interval / 2.0).map(|t| ((t - first) / interval).round()).collect();
-    let count = slots.len() as f64;
-    let mut sparse_fit = false;
-    for rate in STANDARD_RATES {
-        if rate >= capture_rate - 1.5 {
-            break;
+/// The share of a `q`-to-one pattern's gaps among `captures` captures (those where it starts no new
+/// game frame) that hold a new frame in `slots` anyway, at the phase that leaves the fewest in
+/// each run between missed frames ([`runs`]).
+fn gaps_filled(slots: &[f64], captures: usize, q: f64) -> f64 {
+    let (filled, gaps) = runs(slots, captures, q).into_iter().fold((0, 0), |(filled, gaps), (range, run)| {
+        let (f, g) = phases()
+            .map(|phase| (run.iter().filter(|k| !starts(**k, q, phase)).count(), range.clone().filter(|k| !starts(*k as f64, q, phase)).count()))
+            .min_by_key(|(f, g)| (*f, std::cmp::Reverse(*g)))
+            .unwrap_or((0, 0));
+        (filled + f, gaps + g)
+    });
+    if gaps == 0 { 1.0 } else { filled as f64 / gaps as f64 }
+}
+
+/// Where the new frames of a full window land among its captures.
+struct Spread {
+    /// Each new frame's capture number, counted from the window's first capture.
+    slots: Vec<f64>,
+    /// How many captures the window holds.
+    captures: usize,
+    capture_rate: f64,
+    /// The window's length in seconds, one capture interval included.
+    span: f64,
+}
+
+impl Spread {
+    /// `None` until the window has filled, and while a stall is in it: a stall (the card or the
+    /// console held frames back for a moment) says nothing about the game's cadence. It threw the
+    /// captures' spacing off and locked to "29 fps" for a few seconds, with a second of no
+    /// generation each way (#265).
+    fn of(captures: &[f64], news: &[f64]) -> Option<Self> {
+        let (Some(&first), Some(&last)) = (captures.first(), captures.last()) else { return None };
+        if captures.len() < 20 || last - first < LOCK_WINDOW * 0.95 {
+            return None;
         }
-        if count > rate * span * TOO_MANY {
-            continue; // more new frames than this rate can make
+        let mut gaps: Vec<f64> = captures.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort_by(f64::total_cmp);
+        let typical = gaps[gaps.len() / 2];
+        if gaps.last().is_some_and(|g| *g > STALL * typical) {
+            return None;
         }
-        if fit(&slots, rate / capture_rate) >= LOCK_FIT {
-            if count >= ENOUGH * rate * span {
-                return Verdict::Lock(rate);
+        let interval = (last - first) / (captures.len() - 1) as f64;
+        let slots = news.iter().filter(|t| **t >= first - interval / 2.0).map(|t| ((t - first) / interval).round()).collect();
+        Some(Self { slots, captures: captures.len(), capture_rate: 1.0 / interval, span: last - first + interval })
+    }
+
+    fn count(&self) -> f64 {
+        self.slots.len() as f64
+    }
+
+    /// The window still loosely holds `rate`'s pattern: a lock at it stays.
+    fn still_fits(&self, rate: f64) -> bool {
+        self.count() >= STAY_FEW * rate * self.span && gaps_filled(&self.slots, self.captures, rate / self.capture_rate) <= STAY_GAPS
+    }
+}
+
+/// Standard rates are offered only this far below the capture rate ([`NEAR_CAPTURE`]).
+fn below_capture(rate: f64, capture_rate: f64) -> bool {
+    rate < capture_rate * NEAR_CAPTURE
+}
+
+/// [`Spread::judge`] over every capture's time and the new frames' times, both oldest first and
+/// within the window. Until the window has filled, or while a stall is in it, the lock stays.
+#[cfg(test)]
+fn judge(captures: &[f64], news: &[f64]) -> Verdict {
+    Spread::of(captures, news).map_or(Verdict::Keep, |spread| spread.judge())
+}
+
+impl Spread {
+    /// The Game frame rate from where new frames land among the captures (§3.3): the lowest
+    /// standard rate whose capture pattern holds [`LOCK_FIT`] of the new frames, judged only with
+    /// enough new frames to tell. When enough came and no rate fits, the capture rate.
+    fn judge(&self) -> Verdict {
+        let (count, span, capture_rate) = (self.count(), self.span, self.capture_rate);
+        let mut sparse_fit = false;
+        for rate in STANDARD_RATES {
+            if !below_capture(rate, capture_rate) {
+                break;
             }
-            sparse_fit = true;
+            if count > rate * span * TOO_MANY {
+                continue; // more new frames than this rate can make
+            }
+            if fit(&self.slots, rate / capture_rate) >= LOCK_FIT {
+                if count >= ENOUGH * rate * span {
+                    return Verdict::Lock(rate);
+                }
+                sparse_fit = true;
+            }
         }
+        if sparse_fit || count < ENOUGH * STANDARD_RATES[0] * span {
+            // A still scene: "no change" is nothing to interpolate, not a slower game.
+            return Verdict::Keep;
+        }
+        // An unsteady game, or one as fast as the capture: every capture counts as new.
+        Verdict::Lock(capture_rate)
     }
-    if sparse_fit || count < ENOUGH * STANDARD_RATES[0] * span {
-        // A still scene: "no change" is nothing to interpolate, not a slower game.
-        return Verdict::Keep;
-    }
-    // An unsteady game, or one as fast as the capture: every capture counts as new.
-    Verdict::Lock(capture_rate)
 }
 
 /// The cadence lock over the captures as they come.
@@ -165,11 +260,15 @@ pub struct Cadence {
     news: VecDeque<f64>,
     rate: Option<f64>,
     capture_rate: Option<f64>,
+    /// A different rate every verdict has said since this time ([`DWELL`]).
+    candidate: Option<(f64, f64)>,
 }
 
 impl Cadence {
     /// Takes in one capture at `at`, `new` or repeated. Returns the rate when it locks to a
-    /// different one (the first lock included).
+    /// different one (the first lock included). The first lock comes with the first verdict; after
+    /// it, another rate replaces the lock only when the lock no longer loosely fits and every
+    /// verdict has said that rate for the dwell (#286).
     pub fn capture(&mut self, at: f64, new: bool) -> Option<f64> {
         self.captures.push_back(at);
         if new {
@@ -189,12 +288,39 @@ impl Cadence {
         {
             self.capture_rate = Some((captures.len() - 1) as f64 / (last - first));
         }
-        let Verdict::Lock(rate) = judge(self.captures.make_contiguous(), self.news.make_contiguous()) else { return None };
-        let changed = self.rate.is_none_or(|old| (old - rate).abs() > 0.5);
-        if changed {
+        let judged = Spread::of(self.captures.make_contiguous(), self.news.make_contiguous()).and_then(|spread| match spread.judge() {
+            Verdict::Lock(rate) => Some((spread, rate)),
+            Verdict::Keep => None,
+        });
+        let Some((spread, rate)) = judged else {
+            self.candidate = None;
+            return None;
+        };
+        let Some(old) = self.rate else {
             self.rate = Some(rate);
+            return Some(rate);
+        };
+        let same = |a: f64, b: f64| (a - b).abs() <= 0.5;
+        // A lock below the capture rate stays while the window still loosely holds its pattern.
+        if same(old, rate) || (below_capture(old, spread.capture_rate) && spread.still_fits(old)) {
+            self.candidate = None;
+            return None;
         }
-        changed.then_some(rate)
+        match self.candidate {
+            Some((candidate, since)) if same(candidate, rate) => {
+                let dwell = if below_capture(rate, spread.capture_rate) { DWELL } else { DWELL_EVERY_CAPTURE };
+                if at - since < dwell {
+                    return None;
+                }
+                self.candidate = None;
+                self.rate = Some(rate);
+                Some(rate)
+            }
+            _ => {
+                self.candidate = Some((rate, at));
+                None
+            }
+        }
     }
 
     /// The Game frame rate, once locked.
@@ -236,8 +362,8 @@ impl GameClock {
         }
     }
 
-    /// The moment of a new frame captured at `capture`.
-    pub fn new_frame(&mut self, capture: f64, rate: Option<f64>) -> f64 {
+    /// The moment of a new frame captured at `capture`, in a capture every `capture_period`.
+    pub fn new_frame(&mut self, capture: f64, rate: Option<f64>, capture_period: f64) -> f64 {
         if let Some((last_capture, _)) = self.last {
             let raw = capture - last_capture;
             if raw > 0.0 && raw < 0.2 {
@@ -251,8 +377,18 @@ impl GameClock {
         let moment = match self.last {
             Some((last_capture, last_moment)) => {
                 let predicted = last_moment + interval * ((capture - last_capture) / interval).round().max(1.0);
-                // Far off (after a stall): start again from the capture; else follow it gently.
-                if (capture - predicted).abs() > interval * 0.5 { capture } else { predicted + 0.05 * (capture - predicted) }
+                // Far off (after a stall, or a frame the game was late with): start again from the
+                // capture; else follow it gently. A late frame moves the game's later frames over
+                // by a capture; in a 60 fps capture that's 16.7 ms, half a 30 fps frame exactly, so
+                // it was just as often followed gently, ~15 frames came in after their moments and
+                // showed late, every few seconds in a game that hitches (#287). When the capture
+                // rate is a whole multiple of the game's, every new frame lands the same way after
+                // its moment, so most of a capture off is such a move. (Otherwise they land up to
+                // most of a capture apart: 30 in 50 at 0, 6.7 and 13.3 ms.)
+                let captures_per_frame = interval / capture_period;
+                let whole = (captures_per_frame - captures_per_frame.round()).abs() < 0.05;
+                let far = if whole { (interval * 0.5).min(capture_period * 0.75) } else { interval * 0.5 };
+                if (capture - predicted).abs() > far { capture } else { predicted + 0.05 * (capture - predicted) }
             }
             None => capture,
         };
@@ -491,6 +627,118 @@ mod tests {
         cadence.rate()
     }
 
+    /// Every lock over `captures`, with when it came; the first lock included.
+    fn locks(captures: &[(f64, bool)]) -> Vec<(f64, f64)> {
+        let mut cadence = Cadence::default();
+        captures.iter().filter_map(|(t, new)| cadence.capture(*t, *new).map(|rate| (*t, rate))).collect()
+    }
+
+    /// True `percent`% of the time, pseudo-randomly, the same on every run.
+    fn chance(seed: &mut u32, percent: u32) -> bool {
+        *seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (*seed >> 16) % 100 < percent
+    }
+
+    #[test]
+    fn a_fast_game_with_a_few_repeats_stays_at_the_capture_rate() {
+        // A 60 fps game at 1080p50 for 4 minutes, with 2 or 3 captures in each 2.5 s reading as
+        // repeats (a brief still, a duplicated frame). It locked at 48 and back (#286).
+        let mut seed = 1u32;
+        let captures: Vec<(f64, bool)> = pattern(50.0, 60.0, 240.0).into_iter().map(|(t, new)| (t, new && !chance(&mut seed, 2))).collect();
+        let repeats = captures.iter().filter(|(_, new)| !new).count();
+        assert!((200..=400).contains(&repeats), "{repeats} repeats in 4 minutes");
+        let locks = locks(&captures);
+        assert_eq!(locks.len(), 1, "one lock, kept: {locks:?}");
+        assert!((locks[0].1 - 50.0).abs() < 0.1, "{locks:?}");
+    }
+
+    /// A 30 fps game in a 60 fps capture for `seconds` that takes 50 ms over 8% of its frames, as
+    /// GTA VI did at 720p60 (190 times in 2 minutes): each new frame shows at the first capture
+    /// after it's done.
+    fn hitching_30_in_60(seconds: f64) -> Vec<(f64, bool)> {
+        let mut seed = 7u32;
+        let mut done = 1.0 / 30.0;
+        (0..(60.0 * seconds) as usize)
+            .map(|i| {
+                let at = i as f64 / 60.0;
+                let new = done <= at + 1e-9;
+                while done <= at + 1e-9 {
+                    done += if chance(&mut seed, 8) { 0.05 } else { 1.0 / 30.0 };
+                }
+                (1.0 + at, new)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_30_fps_game_that_hitches_stays_at_30() {
+        // Each hitch moves the later frames over by a capture. Tried at one phase over the
+        // window, they read as unsteady and the lock went to 60 for up to 46 s (#286).
+        let captures = hitching_30_in_60(240.0);
+        let locks = locks(&captures);
+        assert_eq!(locks, vec![(locks[0].0, 30.0)], "one lock at 30, kept");
+    }
+
+    #[test]
+    fn the_game_clock_starts_again_after_a_hitch() {
+        // In a 60 fps capture, a hitch moves the 30 fps frames over by 16.7 ms, half a frame:
+        // followed gently, ~15 frames came in after their moments and showed late (#287).
+        let mut clock = GameClock::default();
+        let behind: Vec<f64> = hitching_30_in_60(120.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t - clock.new_frame(t, Some(30.0), 1.0 / 60.0)).collect();
+        let behind_moment = behind.iter().filter(|b| **b > 0.002).count();
+        assert_eq!(behind_moment, 0, "of {} new frames, came in more than 2 ms after their moments", behind.len());
+    }
+
+    #[test]
+    fn a_30_fps_game_with_repeats_read_as_new_stays_at_30() {
+        // A 30 fps game at 720p60 for 4 minutes. Every 10 s, a noisy stretch of 2 s where a
+        // quarter of its repeats read as new. It went 30 → 60 → 30 eight times in 2 minutes (#286).
+        let mut seed = 2u32;
+        let captures: Vec<(f64, bool)> =
+            pattern(60.0, 30.0, 240.0).into_iter().map(|(t, new)| (t, new || ((t - 1.0) % 10.0 < 2.0 && chance(&mut seed, 25)))).collect();
+        let locks = locks(&captures);
+        assert_eq!(locks.iter().map(|(_, rate)| *rate).collect::<Vec<_>>(), vec![30.0], "one lock at 30, kept: {locks:?}");
+        // A few read as new all the time doesn't move it either.
+        let captures: Vec<(f64, bool)> = pattern(60.0, 30.0, 240.0).into_iter().map(|(t, new)| (t, new || chance(&mut seed, 5))).collect();
+        assert_eq!(lock_of(&captures), Some(30.0));
+    }
+
+    #[test]
+    fn a_faster_pattern_locks_again_too() {
+        // Gameplay at 30, then menus at 60, starting at 4.0 s.
+        let mut captures = pattern(60.0, 30.0, 3.0);
+        captures.extend(pattern(60.0, 60.0, 4.0).into_iter().map(|(t, new)| (t + 3.0, new)));
+        let locks = locks(&captures);
+        let (at, rate) = *locks.last().unwrap();
+        assert_eq!(locks.len(), 2, "{locks:?}");
+        assert!((rate - 60.0).abs() < 0.1 && at - 4.0 <= 3.0, "within about 3 s, the dwell included: {locks:?}");
+    }
+
+    #[test]
+    fn a_moment_of_fewer_new_frames_keeps_the_lock() {
+        // A 60 fps game at 1080p50 that makes only 40% new frames for a second (a slow stretch),
+        // once every 20 s for 4 minutes.
+        let mut seed = 3u32;
+        let captures: Vec<(f64, bool)> = pattern(50.0, 60.0, 240.0)
+            .into_iter()
+            .map(|(t, new)| {
+                let slow = (t - 1.0) % 20.0 > 10.0 && (t - 1.0) % 20.0 < 11.0;
+                (t, if slow { chance(&mut seed, 40) } else { new })
+            })
+            .collect();
+        let locks = locks(&captures);
+        assert!(locks.len() <= 2, "leaves 50 at most once: {locks:?}");
+        assert!((locks.last().unwrap().1 - 50.0).abs() < 0.1, "{locks:?}");
+    }
+
+    #[test]
+    fn rates_near_the_capture_rate_are_not_offered() {
+        // 48 in 50 is one repeat in 25 captures: it reads as every capture new.
+        let rate = lock_of(&pattern(50.0, 48.0, 3.0)).expect("locked");
+        assert!((rate - 50.0).abs() < 0.1, "{rate}");
+        assert_eq!(lock_of(&pattern(60.0, 48.0, 3.0)), Some(48.0), "48 in 60 still locks at 48");
+    }
+
     #[test]
     fn locks_to_the_games_rate_from_where_new_frames_land() {
         assert_eq!(lock_of(&pattern(60.0, 30.0, 3.0)), Some(30.0), "30 in 60: every other capture");
@@ -539,12 +787,15 @@ mod tests {
         }
         assert!((cadence.rate().unwrap() - 60.0).abs() < 0.1);
         let mut relocked = None;
+        // The gameplay starts at 4.0 s (`pattern` starts at 1.0).
         for (t, new) in pattern(60.0, 30.0, 4.0).into_iter().map(|(t, new)| (t + 3.0, new)) {
             if let Some(rate) = cadence.capture(t, new) {
-                relocked = Some(rate);
+                relocked = Some((t, rate));
             }
         }
-        assert_eq!(relocked, Some(30.0));
+        let (at, rate) = relocked.expect("locked again");
+        assert_eq!(rate, 30.0);
+        assert!(at - 4.0 <= 3.0, "within about 3 s, the dwell included: {:.2} s", at - 4.0);
         assert_eq!(cadence.rate(), Some(30.0));
     }
 
@@ -721,12 +972,21 @@ mod tests {
     fn the_game_clock_evens_out_a_30_in_50_pattern() {
         let mut clock = GameClock::default();
         let captures: Vec<f64> = pattern(50.0, 30.0, 2.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t).collect();
-        let moments: Vec<f64> = captures.iter().map(|c| clock.new_frame(*c, Some(30.0))).collect();
+        let moments: Vec<f64> = captures.iter().map(|c| clock.new_frame(*c, Some(30.0), 1.0 / 50.0)).collect();
         for w in moments[20..].windows(2) {
             assert!((w[1] - w[0] - 1.0 / 30.0).abs() < 0.002, "{:.4}", w[1] - w[0]);
         }
+        // Other steady patterns are evened out too, not started again at each capture.
+        for (capture, game) in [(60.0, 25.0), (60.0, 24.0), (50.0, 25.0), (60.0, 30.0)] {
+            let mut clock = GameClock::default();
+            let captures = pattern(capture, game, 4.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t);
+            let moments: Vec<f64> = captures.map(|c| clock.new_frame(c, Some(game), 1.0 / capture)).collect();
+            for w in moments[20..].windows(2) {
+                assert!((w[1] - w[0] - 1.0 / game).abs() < 0.002, "{game} in {capture}: {:.4}", w[1] - w[0]);
+            }
+        }
         clock.reset();
-        assert_eq!(clock.new_frame(5.0, Some(30.0)), 5.0, "a fresh clock starts from the capture");
+        assert_eq!(clock.new_frame(5.0, Some(30.0), 1.0 / 50.0), 5.0, "a fresh clock starts from the capture");
     }
 
     #[test]
