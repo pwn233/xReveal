@@ -57,6 +57,36 @@ pub struct Row {
     pub nav: Nav,
 }
 
+/// The Video format last asked for while the switch to it still runs (#288). Until the picture
+/// restarts, the format on screen is the old one, so quick ←/→ presses step from the one asked for
+/// instead: stepping from the screen would ask again for the format already on its way.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AskedFormat(Option<source::VideoFormat>);
+
+impl AskedFormat {
+    /// What the Video format row shows, and ←/→ step from: the one asked for, else the one on screen.
+    pub fn shown(self, on_screen: Option<source::VideoFormat>) -> Option<source::VideoFormat> {
+        self.0.or(on_screen)
+    }
+
+    /// Asks for `format`. False when it's the one shown already, so there's nothing to ask.
+    pub fn ask(&mut self, format: source::VideoFormat, on_screen: Option<source::VideoFormat>) -> bool {
+        if self.shown(on_screen) == Some(format) {
+            return false;
+        }
+        self.0 = Some(format);
+        true
+    }
+
+    /// A new snapshot from the app. Once no switch runs, the screen shows what was last asked for,
+    /// or the switch failed and the screen says why: either way, the screen is right again.
+    pub fn refreshed(&mut self, switching: bool) {
+        if !switching {
+            self.0 = None;
+        }
+    }
+}
+
 thread_local! {
     // The row to highlight while the drawer renders, and the switch under the cursor.
     static FOCUS: Cell<Option<(&'static str, usize)>> = const { Cell::new(None) };
@@ -116,7 +146,8 @@ impl SettingsDrawer {
         match self.tab {
             Tab::Source => {
                 let current = self.model.current.as_ref();
-                let format = current.and_then(|(_, f)| self.formats.iter().position(|c| c == f)).unwrap_or(0);
+                let shown = self.asked_format.shown(current.map(|(_, f)| *f));
+                let format = shown.and_then(|f| self.formats.iter().position(|c| *c == f)).unwrap_or(0);
                 // "None" first, then the inputs.
                 let card = current.and_then(|(i, _)| self.card_ids.iter().position(|c| c == &i.os_id)).map_or(0, |i| i + 1);
                 if self.model.camera != Access::Granted {
@@ -140,7 +171,7 @@ impl SettingsDrawer {
                 rows.push(row("Video format", 2, Nav::Choice { len: self.formats.len(), at: format, pick: |this, i, _, cx| {
                     if let Some(format) = this.formats.get(i).copied()
                         && let Some((identity, current)) = this.model.current.clone()
-                        && current != format
+                        && this.asked_format.ask(format, Some(current))
                     {
                         cx.emit(DrawerEvent::Source(identity.os_id, format));
                     }
@@ -478,7 +509,8 @@ impl SettingsDrawer {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
-    use super::{Tab, step_choice, step_slider, step_tab};
+    use super::{AskedFormat, Tab, step_choice, step_slider, step_tab};
+    use crate::source::VideoFormat;
 
     #[test]
     fn choices_stop_at_the_ends() {
@@ -493,6 +525,33 @@ mod tests {
         assert_eq!(step_slider(50.0, 0.0, 100.0, 1.0, -10), 40.0);
         assert_eq!(step_slider(98.0, 0.0, 100.0, 1.0, 10), 100.0);
         assert!((step_slider(1.777, 1.0, 4.0, 0.01, 1) - 1.79).abs() < 1e-4, "lands back on the grid");
+    }
+
+    #[test]
+    fn quick_presses_step_from_the_format_asked_for() {
+        // The drawer's list, and the format on screen: it stays the same until a switch is through.
+        let formats: Vec<VideoFormat> = [(1080, 20.0), (1080, 25.0), (1080, 30.0), (1080, 50.0), (1080, 60.0), (720, 50.0), (720, 60.0)]
+            .iter()
+            .map(|&(height, fps)| VideoFormat { width: height * 16 / 9, height, fps })
+            .collect();
+        let on_screen = Some(formats[0]);
+        let mut asked = AskedFormat::default();
+        let mut asks = Vec::new();
+        for _ in 0..6 {
+            let at = formats.iter().position(|f| Some(*f) == asked.shown(on_screen)).unwrap();
+            let next = formats[step_choice(at, formats.len(), 1)];
+            if asked.ask(next, on_screen) {
+                asks.push(next);
+            }
+            // The app refreshes the drawer while the switches still run.
+            asked.refreshed(true);
+        }
+        assert_eq!(asks, formats[1..].to_vec(), "six presses, six steps, each asked once");
+        assert_eq!(asked.shown(on_screen), Some(formats[6]));
+
+        assert!(!asked.ask(formats[6], on_screen), "the format already on its way isn't asked again");
+        asked.refreshed(false);
+        assert_eq!(asked.shown(on_screen), on_screen, "once no switch runs, the screen is right again");
     }
 
     #[test]
