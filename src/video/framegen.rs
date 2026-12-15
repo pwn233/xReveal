@@ -62,6 +62,12 @@ const HOLD_SAFETY: f64 = 0.001;
 /// after their moments in turn, so a third of them are the latest; the 90th percentile happened
 /// to cover them and a slightly different lock didn't, and those frames were shown late (#265).
 const LATE: f64 = 0.95;
+/// How much later than that a new frame can come and still be on time, at the least. The
+/// Reference card now and then delivers a frame about 7 ms later than usual (every 5–20 s at
+/// 1080p50, #287), too rarely for a second's lags to show it. The refresh a new frame waits for,
+/// plus the safety, covers that at 60 or 120 Hz; at 180 Hz it's 6.6 ms, and those frames came in
+/// just after the refresh that wanted them and were counted late.
+const LATE_ROOM: f64 = 0.0085;
 /// How long the lags are measured on the locked clock before the hold is set.
 pub const SETTLE: f64 = 1.0;
 /// A game this close to the refresh already fills it.
@@ -425,7 +431,7 @@ impl Hold {
         lags.sort_by(f64::total_cmp);
         let at = |p: f64| if lags.is_empty() { 0.0 } else { lags[((lags.len() - 1) as f64 * p).round() as usize] };
         let (typical, late) = (at(0.5), at(LATE));
-        let added = 1.0 / rate + (late - typical).max(0.0) + refresh_period + HOLD_SAFETY;
+        let added = 1.0 / rate + (late - typical).max(0.0) + (refresh_period + HOLD_SAFETY).max(LATE_ROOM);
         Hold { added, lag: added + refresh_period, typical }
     }
 
@@ -862,21 +868,27 @@ mod tests {
         let at_30 = Hold::for_lock(30.0, &lags, refresh);
         let at_50 = Hold::for_lock(50.0, &lags, refresh);
         assert!((at_30.added - at_50.added - (1.0 / 30.0 - 1.0 / 50.0)).abs() < 1e-9, "the same margin, a longer frame");
-        let margin = at_50.added - 0.02 - refresh;
-        assert!(margin > 0.003 && margin < 0.006, "the spread of late frames plus a little: {margin}");
+        // Past the frame: the spread of late frames, then room for a rarer late one. On a 180 Hz
+        // screen that's more than a refresh and the safety (#287).
+        let spread = at_50.added - 0.02 - LATE_ROOM;
+        assert!(spread > 0.003 && spread < 0.005, "the spread of late frames: {spread}");
+        // On a 60 Hz screen the refresh and the safety already leave more than that room.
+        let at_60_hz = Hold::for_lock(50.0, &lags, 1.0 / 60.0);
+        assert!((at_60_hz.added - 0.02 - spread - (1.0 / 60.0 + HOLD_SAFETY)).abs() < 1e-9, "{at_60_hz:?}");
         assert!((at_30.typical - 0.008).abs() < 0.001);
         // The lag it adds is the hold plus the refresh a generated frame waits to reach the screen.
         assert!((at_30.lag - at_30.added - refresh).abs() < 1e-9);
-        // With the Reference card's steady arrivals: about +45 ms at 30 fps content on the 180 Hz
-        // screen (measured: +44.6) and about +32 ms at 50 (§3.3, §4).
+        // With the Reference card's steady arrivals: about +47 ms at 30 fps content on the 180 Hz
+        // screen and about +34 ms at 50 (§3.3, §4). Before the room for a late delivery they were
+        // +45 (measured: +44.6) and +32.
         let steady: Vec<f64> = (0..60).map(|i| 0.008 + 0.0003 * (i % 2) as f64).collect();
         let (steady_30, steady_50) = (Hold::for_lock(30.0, &steady, refresh), Hold::for_lock(50.0, &steady, refresh));
-        assert!((steady_30.lag * 1000.0 - 45.0).abs() < 1.5, "{}", steady_30.lag);
-        assert!((steady_50.lag * 1000.0 - 32.0).abs() < 1.5, "{}", steady_50.lag);
+        assert!((steady_30.lag * 1000.0 - 47.0).abs() < 1.5, "{}", steady_30.lag);
+        assert!((steady_50.lag * 1000.0 - 34.0).abs() < 1.5, "{}", steady_50.lag);
         // The refresh's moment trails by the typical arrival, then the hold.
         assert!((at_30.behind(at_30.added) - (at_30.typical + at_30.added)).abs() < 1e-9);
-        // With nothing measured yet, a game frame and a refresh.
-        assert!((Hold::for_lock(30.0, &[], refresh).added - (1.0 / 30.0 + refresh + HOLD_SAFETY)).abs() < 1e-9);
+        // With nothing measured yet, a game frame and the room for a late one.
+        assert!((Hold::for_lock(30.0, &[], refresh).added - (1.0 / 30.0 + LATE_ROOM)).abs() < 1e-9);
         // A 30 fps game in a 50 fps capture: new frames land 0, 6.7 and 13.3 ms after their
         // moments in turn, plus jitter. The latest must still be on time.
         let pattern: Vec<f64> = (0..30).map(|i| 0.017 + [0.0, 0.0067, 0.0133][i % 3] + 0.0002 * (i % 5) as f64).collect();

@@ -862,4 +862,104 @@ mod gpu_tests {
         assert!(mean_diff(&at(0.3), &real_a) < 0.01, "before the middle: A, no blend");
         assert!(mean_diff(&at(0.7), &real_b) < 0.01, "after it: B");
     }
+
+    /// The GPU milliseconds `work` takes, from timestamp queries around it.
+    fn gpu_ms(device: &ID3D11Device, context: &ID3D11DeviceContext, work: impl FnOnce()) -> f64 {
+        use windows::core::Interface;
+        let query = |kind| unsafe {
+            let mut query = None;
+            device.CreateQuery(&D3D11_QUERY_DESC { Query: kind, MiscFlags: 0 }, Some(&mut query)).unwrap();
+            query.unwrap()
+        };
+        let (disjoint, start, end) = (query(D3D11_QUERY_TIMESTAMP_DISJOINT), query(D3D11_QUERY_TIMESTAMP), query(D3D11_QUERY_TIMESTAMP));
+        unsafe {
+            context.Begin(&disjoint);
+            context.End(&start);
+        }
+        work();
+        unsafe {
+            context.End(&end);
+            context.End(&disjoint);
+            context.Flush();
+        }
+        // GetData answers S_FALSE until the GPU is done, which windows-rs reads as Ok: ask it raw.
+        let get = |q: &ID3D11Query, out: *mut std::ffi::c_void, size: usize| loop {
+            let hr = unsafe { (Interface::vtable(context).GetData)(Interface::as_raw(context), Interface::as_raw(q), out, size as u32, 0) };
+            assert!(hr.is_ok(), "{hr:?}");
+            if hr.0 == 0 {
+                break;
+            }
+        };
+        let (mut t0, mut t1, mut clock) = (0u64, 0u64, D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default());
+        get(&start, &mut t0 as *mut u64 as _, 8);
+        get(&end, &mut t1 as *mut u64 as _, 8);
+        get(&disjoint, &mut clock as *mut _ as _, size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>());
+        (t1 - t0) as f64 / clock.Frequency as f64 * 1000.0
+    }
+
+    /// GPU time on this PC's own GPU at the real sizes: the pre-pass on a 1920×1080 NV12 pair, and
+    /// the blend mode into a Windowed (1711×974) and a Fullscreen (3440×1440) back buffer. On the
+    /// RTX 3060 Ti: 0.6 ms, 0.3 ms and 0.6 ms, so the refresh that takes a new frame in uses about
+    /// 1.2 ms of a 180 Hz refresh's 5.6 (#287). Run by hand:
+    /// `cargo test --release -- --ignored framegen_gpu_time --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn framegen_gpu_time() {
+        let (device, context) = create_device_of(windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE).expect("hardware device");
+        let shaders = Shaders::new(&device, &compile_all().expect("Frame generation's shaders compile")).unwrap();
+        let pass = VideoPass::new(&device).unwrap();
+        let (w, h) = (1920u32, 1080u32);
+        let frame = |shift: u32| {
+            let planes = Planes::new(&device, Layout::Nv12, w, h).unwrap();
+            let luma: Vec<u8> = (0..w * h).map(|i| (((i % w + shift) * 7 + (i / w) * 13) % 251) as u8).collect();
+            let chroma: Vec<u8> = (0..w * h / 2).map(|i| (i % 241) as u8).collect();
+            write_rows(&context, &planes.textures[0], &luma, w as usize, w as usize, h as usize).unwrap();
+            write_rows(&context, &planes.textures[1], &chroma, w as usize, w as usize, (h / 2) as usize).unwrap();
+            planes
+        };
+        let (a, b) = (frame(0), frame(5));
+        let sized = Sized::new(&device, w, h).unwrap();
+        let info = FrameInfo { width: w, height: h, layout: Layout::Nv12, os_squeezed: false };
+        let report = |what: String, mut times: Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            eprintln!("{what}: GPU {:.2} ms median of {}, slowest {:.2}", times[times.len() / 2], times.len(), times[times.len() - 1]);
+        };
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 0, &a, info, None).unwrap();
+        // Alternating pairs, as the video loop does: B's pyramid and the field's slot swap each time.
+        let mut times = Vec::new();
+        let (mut lum_b, mut block_cur) = (1usize, 0usize);
+        for n in 0..60 {
+            let frame = if n % 2 == 0 { &b } else { &a };
+            times.push(gpu_ms(&device, &context, || {
+                pre_pass(&shaders, &context, &pass.bilinear, &sized, lum_b, frame, info, Some((block_cur, n > 0))).unwrap();
+            }));
+            lum_b = 1 - lum_b;
+            block_cur = 1 - block_cur;
+        }
+        report(format!("pre-pass {w}x{h}"), times);
+
+        for (out_w, out_h) in [(1711u32, 974u32), (3440, 1440)] {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: out_w,
+                Height: out_h,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                CPUAccessFlags: 0,
+                MiscFlags: 0,
+            };
+            let view = unsafe {
+                let (mut texture, mut view) = (None, None);
+                device.CreateTexture2D(&desc, None, Some(&mut texture)).unwrap();
+                device.CreateRenderTargetView(&texture.unwrap(), None, Some(&mut view)).unwrap();
+                view.unwrap()
+            };
+            let plan = picture::plan(info, &PictureSettings::default(), (out_w as f64, out_h as f64));
+            let times = (0..120).map(|_| gpu_ms(&device, &context, || blend(&shaders, &pass, &context, &view, &plan, &a, &b, &sized, 0.5, true).unwrap())).collect();
+            report(format!("blend into {out_w}x{out_h}"), times);
+        }
+    }
 }

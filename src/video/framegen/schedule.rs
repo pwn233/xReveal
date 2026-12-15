@@ -576,6 +576,43 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_the_card_delivers_7_ms_late_is_on_time_at_180_hz() {
+        // #287: the Reference card now and then delivers a frame about 7 ms later than usual. At
+        // 180 Hz the hold left 6.6 ms for that, and such frames came in just after the refresh
+        // that wanted them. Every capture here is a new game frame (a 50 fps game), and every 37th
+        // comes in 7.2 ms late, so they fall at every phase against the refreshes.
+        let shared = shared(None);
+        let mut s: Schedule<u32, Frame> = Schedule::new(0.0);
+        s.refresh_hz = 180.0;
+        let key = FormatKey { millifps: 50_000, ..KEY };
+        let arrival = |i: usize| 1.0 + i as f64 / 50.0 + 0.004 + if i > 200 && i.is_multiple_of(37) { 0.0072 } else { 0.0 };
+        let mut refresh = 1.0;
+        let mut taken = 0;
+        for i in 0..50 * 60 {
+            let at = 1.0 + i as f64 / 50.0;
+            let stamps = Stamps { capture: at, arrival: arrival(i) };
+            if let Some((real, planes)) = s.take(stamps.arrival, Capture { key, grid: Some(grid((i % 200) as u8)), stamps }) {
+                s.push_waiting(Waiting { planes: planes.unwrap_or(0), info: info(), real });
+            }
+            // The refreshes before the next capture comes in.
+            while refresh + 1.0 / 180.0 < arrival(i + 1) {
+                refresh += 1.0 / 180.0;
+                if matches!(s.publish(&shared), State::Generating { .. }) {
+                    let tick = s.refresh(refresh, &shared);
+                    taken += tick.take_in.is_some() as usize;
+                    s.shown(tick.moment, tick.new_picture);
+                }
+            }
+        }
+        assert!(taken > 2500, "{taken} frames taken in");
+        assert_eq!(lock(&shared.stats).summary(0).late, 0, "a 7 ms late delivery is still on time");
+        // What that costs: one game frame, and 8.5 ms past the usual arrival instead of a refresh
+        // and the safety (6.6 ms); then the refresh to reach the screen.
+        let State::Generating { added, .. } = s.state(None) else { panic!("generating") };
+        assert!((added - (0.02 + 0.0085 + 1.0 / 180.0)).abs() < 1e-6, "{added}");
+    }
+
+    #[test]
     fn a_60_target_moves_the_picture_on_every_other_refresh() {
         let shared = shared(Some(60.0));
         let mut s: Schedule<u32, Frame> = Schedule::new(0.0);
