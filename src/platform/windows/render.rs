@@ -272,12 +272,34 @@ impl Planes {
     }
 }
 
+/// One wait on the swap chain's frame-latency object per present. With at most one frame in
+/// flight, a wait whose present never came leaves nothing to signal the object, so waiting again
+/// would run to the timeout: a second-long freeze each time the lock changed (#265). Such a turn is
+/// kept for the next present instead.
+#[derive(Debug, Default)]
+struct LatencyTurn {
+    kept: bool,
+}
+
+impl LatencyTurn {
+    /// Whether this present must wait first: not when an earlier wait's turn is still unused.
+    fn must_wait(&mut self) -> bool {
+        !std::mem::take(&mut self.kept)
+    }
+
+    /// The wait just made won't be followed by a present: the next present uses it.
+    fn keep(&mut self) {
+        self.kept = true;
+    }
+}
+
 struct Renderer {
     surface: Surface,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     swap_chain: IDXGISwapChain2,
     frame_latency: HANDLE,
+    turn: LatencyTurn,
     target: Option<ID3D11RenderTargetView>,
     size: (u32, u32),
     pass: VideoPass,
@@ -320,6 +342,7 @@ impl Renderer {
                 context,
                 swap_chain,
                 frame_latency,
+                turn: LatencyTurn::default(),
                 target: None,
                 size: (desc.Width, desc.Height),
                 pass,
@@ -344,10 +367,18 @@ impl Renderer {
         Ok(self.target.clone().expect("created above"))
     }
 
+    /// Waits until the swap chain can take the next present, unless an earlier wait's turn is
+    /// still unused ([`LatencyTurn`]).
+    fn wait_for_turn(&mut self) {
+        if self.turn.must_wait() {
+            unsafe { WaitForSingleObjectEx(self.frame_latency, 1000, true) };
+        }
+    }
+
     /// Draws `frame` (or just black) and presents it at the next refresh.
     fn draw(&mut self, frame: Option<&Frame>) -> Result<()> {
+        self.wait_for_turn();
         unsafe {
-            WaitForSingleObjectEx(self.frame_latency, 1000, true);
             self.follow_window_size()?;
             let target = self.target()?;
             match frame {
@@ -588,6 +619,22 @@ fn compile_source(source: &str, name: PCSTR, entry: PCSTR, target: PCSTR) -> Res
         }
         let blob = blob.expect("compiled");
         Ok(std::slice::from_raw_parts(blob.GetBufferPointer() as *const u8, blob.GetBufferSize()).to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LatencyTurn;
+
+    #[test]
+    fn a_wait_with_no_present_after_it_is_used_by_the_next_present() {
+        let mut turn = LatencyTurn::default();
+        assert!(turn.must_wait(), "the first present waits");
+        // Generating waited, then the lock changed before it presented: the Off-style draw that
+        // follows must not wait again, or it sits out the whole timeout with nothing in flight.
+        turn.keep();
+        assert!(!turn.must_wait(), "the kept turn is used");
+        assert!(turn.must_wait(), "and only once");
     }
 }
 

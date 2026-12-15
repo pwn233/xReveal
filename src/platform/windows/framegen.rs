@@ -21,7 +21,6 @@ use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::{DXGI_FRAME_STATISTICS, DXGI_PRESENT};
 use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow};
-use windows::Win32::System::Threading::WaitForSingleObjectEx;
 use windows::Win32::UI::WindowsAndMessaging::IsIconic;
 use windows::core::{PCWSTR, Result, s};
 
@@ -358,7 +357,7 @@ impl<'s> Generator<'s> {
             }
         }
 
-        unsafe { WaitForSingleObjectEx(r.frame_latency, 1000, true) };
+        r.wait_for_turn();
         let now = host_seconds();
         r.follow_window_size()?;
         let target = r.target()?;
@@ -368,7 +367,9 @@ impl<'s> Generator<'s> {
             Taken::Closed => return Ok(true),
         }
         if !matches!(self.schedule.state(lock(&shared.framegen).target), State::Generating { .. }) {
-            // A new Video format or a new lock with nothing to add: show it as with it Off.
+            // A new Video format or a new lock with nothing to add: show it as with it Off. Nothing
+            // is presented here, so the next present uses this refresh's wait (#265).
+            r.turn.keep();
             return Ok(false);
         }
 
