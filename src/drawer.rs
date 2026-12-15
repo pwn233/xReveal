@@ -101,6 +101,8 @@ impl Slide {
 pub struct DrawerModel {
     pub sources: Vec<SourceInfo>,
     pub current: Option<(SourceIdentity, VideoFormat)>,
+    /// A Source or Video format switch is asked for and not through yet (#288).
+    pub switching: bool,
     /// The device on screen offers its own settings window (Windows drivers).
     pub device_settings: bool,
     /// The picture settings in effect, including the current Source's colour choices.
@@ -336,6 +338,8 @@ pub struct SettingsDrawer {
     target_input: Entity<InputState>,
     /// The selectors: Input (card), Video format, sound Input, Output (see [`chooser`]).
     choosers: [chooser::Chooser; chooser::COUNT],
+    /// The Video format asked for while its switch runs (#288).
+    asked_format: nav::AskedFormat,
     /// The selector whose list is open.
     open_chooser: Option<usize>,
     /// The pointer is over the update button, or over its tip (#145); whether the tip shows, and
@@ -466,6 +470,7 @@ impl SettingsDrawer {
             sliders,
             target_input,
             choosers: Default::default(),
+            asked_format: Default::default(),
             open_chooser: None,
             update_hover: (false, false),
             update_tip_open: false,
@@ -553,7 +558,9 @@ impl SettingsDrawer {
         let info = current_id.as_ref().and_then(|id| model.sources.iter().find(|s| &s.identity.os_id == id));
         self.formats = info.map(|i| source::choices(&i.formats)).unwrap_or_default();
         let labels: Vec<String> = self.formats.iter().copied().map(readout).collect();
-        let format_index = model.current.as_ref().and_then(|(_, f)| self.formats.iter().position(|c| c == f));
+        self.asked_format.refreshed(model.switching);
+        let shown = self.asked_format.shown(model.current.as_ref().map(|(_, f)| *f));
+        let format_index = shown.and_then(|f| self.formats.iter().position(|c| *c == f));
         self.choosers[chooser::FORMAT].set(labels, format_index);
 
         // Sound inputs (the card's own audio marked) and outputs (the system output first).

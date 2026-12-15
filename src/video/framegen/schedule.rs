@@ -294,7 +294,7 @@ impl<P, F: Timed> Schedule<P, F> {
         if !(new || self.cadence.every_capture()) {
             return None;
         }
-        let moment = self.clock.new_frame(at, self.cadence.rate());
+        let moment = self.clock.new_frame(at, self.cadence.rate(), self.capture_interval());
         self.lags.push_back(capture.stamps.arrival - moment);
         while self.lags.len() > LAGS {
             self.lags.pop_front();
@@ -692,3 +692,4 @@ mod tests {
         let _ = shared;
     }
 }
+
