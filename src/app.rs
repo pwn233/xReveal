@@ -192,6 +192,8 @@ pub struct XReveal {
     crash_note_timer: Option<Task<()>>,
     /// What the log last said about the input on screen, to log only changes.
     logged_source: Option<String>,
+    /// Source switches asked for and not through yet: each waits its turn on this thread (#288).
+    switches_running: usize,
     /// The picture has been one flat colour for a while: a hint over it, never a screen (#108).
     blank_hint: Option<String>,
     /// Held while the Picture shows, so the display doesn't sleep mid-game (#215).
@@ -315,6 +317,7 @@ impl XReveal {
             crash_note: None,
             crash_note_timer: None,
             logged_source: None,
+            switches_running: 0,
             blank_hint: None,
             renders: 0,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1034,6 +1037,7 @@ impl XReveal {
         if let Some(video) = &self.video {
             model.sources = video.sources().to_vec();
             model.current = video.current().cloned();
+            model.switching = self.switches_running > 0;
             model.device_settings = video.has_device_settings();
             if let Some((identity, _)) = &model.current {
                 model.picture = setup.picture_for(identity);
@@ -2046,10 +2050,12 @@ impl XReveal {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.status = "Restarting picture…".into();
+            self.switches_running += 1;
             cx.notify();
             // Let the notice paint before opening the device (which blocks for a moment).
             cx.spawn_in(window, async move |this, cx| {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.switches_running -= 1;
                     if let Some(video) = &mut this.video {
                         this.status = match video.switch_to(&os_id, choice) {
                             Ok(()) => video.description().to_owned(),
