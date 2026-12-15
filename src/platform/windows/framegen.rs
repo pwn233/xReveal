@@ -274,7 +274,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
         let state = g.schedule.publish(shared);
         // Minimised, generation pauses (frames show as with it Off, unseen).
         let paused = rules::reset_for(rules::Event::Minimised).pause && unsafe { IsIconic(r.surface.parent) }.as_bool();
-        let closed = if matches!(state, State::Generating { .. }) && !paused { g.each_refresh(r, slot, shared)? } else { g.as_with_it_off(r, slot, shared) };
+        let closed = if matches!(state, State::Generating { .. }) && !paused {
+            g.each_refresh(r, slot, shared)?
+        } else {
+            g.settle_presents(r, shared);
+            g.as_with_it_off(r, slot, shared)
+        };
         if closed {
             return Ok(Ended::Closed);
         }
@@ -482,6 +487,19 @@ impl<'s> Generator<'s> {
         while self.pending.len() > 16 {
             self.pending.pop_front();
         }
+    }
+
+    /// Generation steps out (Finding a new lock, or paused): presents from here on are Off's, at the
+    /// game's rate. The ones it left are timed now, as far as the statistics reach, and the rest
+    /// go: matched later, they were placed as if every present since had come at the refresh
+    /// period, and one read 0.7 s with nothing late (#286). The sync goes too, so the period isn't
+    /// measured across Off's presents.
+    fn settle_presents(&mut self, r: &Renderer, shared: &VideoShared) {
+        if !self.pending.is_empty() {
+            self.match_presents(r, shared);
+            self.pending.clear();
+        }
+        self.last_sync = None;
     }
 }
 
