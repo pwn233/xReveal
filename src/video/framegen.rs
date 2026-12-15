@@ -124,25 +124,49 @@ fn phases() -> impl Iterator<Item = f64> {
     (0..50).map(|j| j as f64 / 50.0)
 }
 
+/// `slots` (each new frame's capture number) split where the game missed a frame, with the
+/// captures each part covers: a missed frame lets the pattern start again at another phase. A
+/// 30 fps game in a 60 fps capture that now and then takes 50 ms over a frame moves its later
+/// frames over by one capture; tried at one phase over the window, half of them sat in the gaps,
+/// the window read as unsteady, and the lock went to 60 for up to 46 s at a time (#286).
+fn runs(slots: &[f64], captures: usize, q: f64) -> Vec<(std::ops::Range<usize>, &[f64])> {
+    // The pattern's own spacing is at most this many captures; anything longer is a miss. (The
+    // measured capture rate is a touch off, so 30 in 60 is 2.001 to one, not 2.)
+    let longest = (1.0 / q - 0.05).ceil() + 0.5;
+    let mut runs = Vec::new();
+    let (mut from, mut capture) = (0, 0);
+    for i in 1..=slots.len() {
+        if i == slots.len() || slots[i] - slots[i - 1] > longest {
+            let to = if i == slots.len() { captures } else { slots[i] as usize };
+            runs.push((capture..to.max(capture), &slots[from..i]));
+            (from, capture) = (i, to.max(capture));
+        }
+    }
+    runs
+}
+
 /// The share of `slots` (each new frame's capture number) that land where a `q`-to-one pattern
-/// starts a new game frame, at its best phase.
+/// starts a new game frame, at the best phase for each run between missed frames ([`runs`]).
 fn fit(slots: &[f64], q: f64) -> f64 {
     if slots.is_empty() {
         return 0.0;
     }
-    phases().map(|phase| slots.iter().filter(|k| starts(**k, q, phase)).count()).max().unwrap_or(0) as f64 / slots.len() as f64
+    let on: usize = runs(slots, 0, q).iter().map(|(_, run)| phases().map(|phase| run.iter().filter(|k| starts(**k, q, phase)).count()).max().unwrap_or(0)).sum();
+    on as f64 / slots.len() as f64
 }
 
 /// The share of a `q`-to-one pattern's gaps among `captures` captures (those where it starts no new
-/// game frame) that hold a new frame in `slots` anyway, at the phase that leaves the fewest.
+/// game frame) that hold a new frame in `slots` anyway, at the phase that leaves the fewest in
+/// each run between missed frames ([`runs`]).
 fn gaps_filled(slots: &[f64], captures: usize, q: f64) -> f64 {
-    phases()
-        .map(|phase| {
-            let gaps = (0..captures).filter(|k| !starts(*k as f64, q, phase)).count();
-            let filled = slots.iter().filter(|k| !starts(**k, q, phase)).count();
-            if gaps == 0 { 1.0 } else { filled as f64 / gaps as f64 }
-        })
-        .fold(f64::INFINITY, f64::min)
+    let (filled, gaps) = runs(slots, captures, q).into_iter().fold((0, 0), |(filled, gaps), (range, run)| {
+        let (f, g) = phases()
+            .map(|phase| (run.iter().filter(|k| !starts(**k, q, phase)).count(), range.clone().filter(|k| !starts(*k as f64, q, phase)).count()))
+            .min_by_key(|(f, g)| (*f, std::cmp::Reverse(*g)))
+            .unwrap_or((0, 0));
+        (filled + f, gaps + g)
+    });
+    if gaps == 0 { 1.0 } else { filled as f64 / gaps as f64 }
 }
 
 /// Where the new frames of a full window land among its captures.
@@ -338,8 +362,8 @@ impl GameClock {
         }
     }
 
-    /// The moment of a new frame captured at `capture`.
-    pub fn new_frame(&mut self, capture: f64, rate: Option<f64>) -> f64 {
+    /// The moment of a new frame captured at `capture`, in a capture every `capture_period`.
+    pub fn new_frame(&mut self, capture: f64, rate: Option<f64>, capture_period: f64) -> f64 {
         if let Some((last_capture, _)) = self.last {
             let raw = capture - last_capture;
             if raw > 0.0 && raw < 0.2 {
@@ -353,8 +377,18 @@ impl GameClock {
         let moment = match self.last {
             Some((last_capture, last_moment)) => {
                 let predicted = last_moment + interval * ((capture - last_capture) / interval).round().max(1.0);
-                // Far off (after a stall): start again from the capture; else follow it gently.
-                if (capture - predicted).abs() > interval * 0.5 { capture } else { predicted + 0.05 * (capture - predicted) }
+                // Far off (after a stall, or a frame the game was late with): start again from the
+                // capture; else follow it gently. A late frame moves the game's later frames over
+                // by a capture; in a 60 fps capture that's 16.7 ms, half a 30 fps frame exactly, so
+                // it was just as often followed gently, ~15 frames came in after their moments and
+                // showed late, every few seconds in a game that hitches (#287). When the capture
+                // rate is a whole multiple of the game's, every new frame lands the same way after
+                // its moment, so most of a capture off is such a move. (Otherwise they land up to
+                // most of a capture apart: 30 in 50 at 0, 6.7 and 13.3 ms.)
+                let captures_per_frame = interval / capture_period;
+                let whole = (captures_per_frame - captures_per_frame.round()).abs() < 0.05;
+                let far = if whole { (interval * 0.5).min(capture_period * 0.75) } else { interval * 0.5 };
+                if (capture - predicted).abs() > far { capture } else { predicted + 0.05 * (capture - predicted) }
             }
             None => capture,
         };
@@ -616,6 +650,43 @@ mod tests {
         let locks = locks(&captures);
         assert_eq!(locks.len(), 1, "one lock, kept: {locks:?}");
         assert!((locks[0].1 - 50.0).abs() < 0.1, "{locks:?}");
+    }
+
+    /// A 30 fps game in a 60 fps capture for `seconds` that takes 50 ms over 8% of its frames, as
+    /// GTA VI did at 720p60 (190 times in 2 minutes): each new frame shows at the first capture
+    /// after it's done.
+    fn hitching_30_in_60(seconds: f64) -> Vec<(f64, bool)> {
+        let mut seed = 7u32;
+        let mut done = 1.0 / 30.0;
+        (0..(60.0 * seconds) as usize)
+            .map(|i| {
+                let at = i as f64 / 60.0;
+                let new = done <= at + 1e-9;
+                while done <= at + 1e-9 {
+                    done += if chance(&mut seed, 8) { 0.05 } else { 1.0 / 30.0 };
+                }
+                (1.0 + at, new)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_30_fps_game_that_hitches_stays_at_30() {
+        // Each hitch moves the later frames over by a capture. Tried at one phase over the
+        // window, they read as unsteady and the lock went to 60 for up to 46 s (#286).
+        let captures = hitching_30_in_60(240.0);
+        let locks = locks(&captures);
+        assert_eq!(locks, vec![(locks[0].0, 30.0)], "one lock at 30, kept");
+    }
+
+    #[test]
+    fn the_game_clock_starts_again_after_a_hitch() {
+        // In a 60 fps capture, a hitch moves the 30 fps frames over by 16.7 ms, half a frame:
+        // followed gently, ~15 frames came in after their moments and showed late (#287).
+        let mut clock = GameClock::default();
+        let behind: Vec<f64> = hitching_30_in_60(120.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t - clock.new_frame(t, Some(30.0), 1.0 / 60.0)).collect();
+        let behind_moment = behind.iter().filter(|b| **b > 0.002).count();
+        assert_eq!(behind_moment, 0, "of {} new frames, came in more than 2 ms after their moments", behind.len());
     }
 
     #[test]
@@ -901,12 +972,21 @@ mod tests {
     fn the_game_clock_evens_out_a_30_in_50_pattern() {
         let mut clock = GameClock::default();
         let captures: Vec<f64> = pattern(50.0, 30.0, 2.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t).collect();
-        let moments: Vec<f64> = captures.iter().map(|c| clock.new_frame(*c, Some(30.0))).collect();
+        let moments: Vec<f64> = captures.iter().map(|c| clock.new_frame(*c, Some(30.0), 1.0 / 50.0)).collect();
         for w in moments[20..].windows(2) {
             assert!((w[1] - w[0] - 1.0 / 30.0).abs() < 0.002, "{:.4}", w[1] - w[0]);
         }
+        // Other steady patterns are evened out too, not started again at each capture.
+        for (capture, game) in [(60.0, 25.0), (60.0, 24.0), (50.0, 25.0), (60.0, 30.0)] {
+            let mut clock = GameClock::default();
+            let captures = pattern(capture, game, 4.0).into_iter().filter(|(_, new)| *new).map(|(t, _)| t);
+            let moments: Vec<f64> = captures.map(|c| clock.new_frame(c, Some(game), 1.0 / capture)).collect();
+            for w in moments[20..].windows(2) {
+                assert!((w[1] - w[0] - 1.0 / game).abs() < 0.002, "{game} in {capture}: {:.4}", w[1] - w[0]);
+            }
+        }
         clock.reset();
-        assert_eq!(clock.new_frame(5.0, Some(30.0)), 5.0, "a fresh clock starts from the capture");
+        assert_eq!(clock.new_frame(5.0, Some(30.0), 1.0 / 50.0), 5.0, "a fresh clock starts from the capture");
     }
 
     #[test]
