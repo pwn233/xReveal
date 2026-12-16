@@ -2,7 +2,7 @@
 
 Each version's section is what xReveal shows in **What's new** after updating to it, and the body of its GitHub release. Keep it short, one line per change, in plain words.
 
-## 0.2.0 – 2026-12-15
+## 0.2.0 – 2026-12-16
 
 - New: Frame generation draws in-between frames so a 30 fps game fills a 120 or 180 Hz screen. Turn it on in Settings › Display; it adds about one game frame of delay and delays the sound to match.
 - New: Stay awake keeps your screen and computer awake while xReveal is open.
