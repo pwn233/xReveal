@@ -2,7 +2,7 @@
 //! follows. Apple calls the change temporary — once xReveal quits, the bundle's own icon
 //! returns (ticket #304, where persistence was considered and dropped).
 
-use objc2::MainThreadMarker;
+use objc2::{AnyThread, MainThreadMarker};
 use objc2_app_kit::{NSApplication, NSImage};
 use objc2_foundation::NSData;
 
@@ -26,6 +26,6 @@ fn png(accent: Accent) -> &'static [u8] {
 pub fn apply(accent: Accent) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let data = NSData::with_bytes(png(accent));
-    let Some(icon) = (unsafe { NSImage::initWithData(NSImage::alloc(mtm), &data) }) else { return };
+    let Some(icon) = (unsafe { NSImage::initWithData(NSImage::alloc(), &data) }) else { return };
     unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
 }
