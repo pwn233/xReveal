@@ -257,7 +257,7 @@ pub mod hints {
         "Swipe two fingers sideways on the touchpad: away from this panel's side to open it, back to close it."
     };
     pub const THEME: &str = "How xReveal's panels look. System follows your computer's light or dark mode.";
-    pub const ACCENT: &str = "The colour that marks what's selected";
+    pub const ACCENT: &str = "The colour that marks what's selected. It tints the app's icon too.";
     pub const OPACITY: &str = "How much of the game shows through this panel";
     pub const STATS_OPACITY: &str = "How much of the game shows through the box";
     pub const DENSITY: &str = "How tightly the settings are packed";

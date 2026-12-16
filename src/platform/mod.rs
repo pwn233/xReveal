@@ -82,6 +82,24 @@ pub fn set_borderless(window: raw_window_handle::RawWindowHandle, borderless: bo
     let _ = (window, borderless, display);
 }
 
+/// The app icon follows the Accent (#305): the title bar, the taskbar button and Alt-Tab on
+/// Windows, the Dock on macOS. Call it on the main thread.
+pub fn set_app_icon(window: &gpui_kit::Window, accent: crate::setup::Accent) {
+    #[cfg(target_os = "windows")]
+    if let Some(raw_window_handle::RawWindowHandle::Win32(win32)) = raw_window(window) {
+        windows::icon::apply(::windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut _), accent);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        macos::icon::apply(accent);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (window, accent);
+    }
+}
+
 /// Frees the window-size drawables GPUI's layer piled up while the UI animated (#225); macOS
 /// only, where the drawer and overlays are drawn in the main window. Call it once the UI is still.
 pub fn trim_drawables(window: raw_window_handle::RawWindowHandle) {
