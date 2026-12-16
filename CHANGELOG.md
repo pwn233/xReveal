@@ -2,6 +2,14 @@
 
 Each version's section is what xReveal shows in **What's new** after updating to it, and the body of its GitHub release. Keep it short, one line per change, in plain words.
 
+## 0.2.0 – 2026-12-16
+
+- New: Frame generation draws in-between frames so a 30 fps game fills a 120 or 180 Hz screen. Turn it on in Settings › Display; it adds about one game frame of delay and delays the sound to match.
+- New: Stay awake keeps your screen and computer awake while xReveal is open.
+- The performance box has four styles, says things in plain words, and stays readable over the picture.
+- Notes at the top of the window never sit under the performance box.
+- Quick ← / → presses on Video format each move one step.
+
 ## 0.1.2 – 2026-11-30
 
 - The refresh button spins while it checks for updates, so you can see it working.
