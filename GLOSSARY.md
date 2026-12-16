@@ -81,6 +81,10 @@ _Avoid_: sidebar, settings window, overlay menu
 A sideways two-finger swipe on a trackpad (or Magic Mouse) that pulls the Settings drawer in or pushes it away: fingers moving away from the drawer's side open it, fingers moving toward it close it. On by default; it can be turned off.
 _Avoid_: gesture, swipe (alone)
 
+**Accent**
+The colour that marks what's selected (Look tab): violet — the app icon's colour and the default — blue, teal, green, amber or pink. The app icon follows the Accent while xReveal runs (its tile takes it, its letters stay light); Explorer, shortcuts and Finder keep the app's own icon, and macOS's Dock returns to it when xReveal quits. Saved as `accent`.
+_Avoid_: theme colour, primary colour
+
 **Stay awake**
 A setting, off by default, that keeps the screen and the computer from going to sleep for as long as xReveal is open, even when no picture is showing. Closing the lid or choosing Sleep still sleeps the computer. Without it, xReveal keeps only the screen awake, and only while the picture shows.
 _Avoid_: caffeinate, keep-alive, no sleep

@@ -6,6 +6,7 @@ pub mod awake;
 pub mod crash;
 mod capture;
 pub mod http;
+pub mod icon;
 pub mod install;
 mod render;
 pub mod screens;

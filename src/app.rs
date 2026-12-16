@@ -374,6 +374,8 @@ impl XReveal {
         }
         // The remembered look; with System it follows the OS's appearance as that changes.
         theme::apply(&this.store.setup.look, theme::appearance_is_dark(window.appearance()), cx);
+        // The app icon follows the Accent (#305): the right colour from launch.
+        crate::platform::set_app_icon(window, this.store.setup.look.accent);
         window.set_rem_size(px(theme::spacing().rem));
         let appearance = cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
             theme::apply(&this.store.setup.look, theme::appearance_is_dark(window.appearance()), cx);
@@ -2023,6 +2025,8 @@ impl XReveal {
                 let density_changed = look.density != self.store.setup.look.density;
                 self.store.update(|s| s.look = look);
                 theme::apply(&look, theme::appearance_is_dark(window.appearance()), cx);
+                // The app icon follows the Accent (#305), live with the swatch.
+                crate::platform::set_app_icon(window, look.accent);
                 // Density sets every window's base text size; a drawer window also changes width.
                 let rem = px(theme::spacing().rem);
                 window.set_rem_size(rem);
