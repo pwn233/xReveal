@@ -26,6 +26,6 @@ fn png(accent: Accent) -> &'static [u8] {
 pub fn apply(accent: Accent) {
     let Some(mtm) = MainThreadMarker::new() else { return };
     let data = NSData::with_bytes(png(accent));
-    let Some(icon) = (unsafe { NSImage::initWithData(NSImage::alloc(), &data) }) else { return };
+    let Some(icon) = NSImage::initWithData(NSImage::alloc(), &data) else { return };
     unsafe { NSApplication::sharedApplication(mtm).setApplicationIconImage(Some(&icon)) };
 }
