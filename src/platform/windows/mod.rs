@@ -13,6 +13,7 @@ pub mod media;
 mod render;
 pub mod screens;
 mod surface;
+mod synth;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -31,10 +32,67 @@ use crate::video::timing::{DelaySettings, Summary};
 use crate::video::{VideoShared, lock};
 use media::{DeviceCapture, Frame};
 
+/// The developer synthetic source (`XREVEAL_SYNTH=1`): known ground-truth frames, no device.
+fn synth_enabled() -> bool {
+    std::env::var("XREVEAL_SYNTH").is_ok_and(|v| v == "1")
+}
+
+fn synth_sources() -> Vec<SourceInfo> {
+    vec![SourceInfo {
+        identity: SourceIdentity { os_id: "synth://reel".into(), serial: None, model: None, name: "Synthetic reel".into() },
+        external: true,
+        formats: vec![source::NativeFormat { width: 1280, height: 720, fps: 30.0, pixel: source::PixelKind::Nv12 }],
+    }]
+}
+
+/// The active capture: a Media Foundation device, or the developer synthetic source.
+enum Capture {
+    Device(DeviceCapture),
+    Synth(synth::SynthCapture),
+}
+
+impl Capture {
+    fn begin(&self) -> windows::core::Result<()> {
+        match self {
+            Self::Device(c) => c.begin(),
+            Self::Synth(c) => c.begin(),
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Device(c) => c.description(),
+            Self::Synth(c) => c.description(),
+        }
+    }
+
+    fn failure(&self) -> Option<windows::core::HRESULT> {
+        match self {
+            Self::Device(c) => c.failure(),
+            Self::Synth(c) => c.failure(),
+        }
+    }
+
+    fn stop(&self) {
+        match self {
+            Self::Device(c) => c.stop(),
+            Self::Synth(c) => c.stop(),
+        }
+    }
+
+    /// Whether the source is still connected (the synthetic source always is).
+    fn connected(&self, os_id: &str) -> bool {
+        match self {
+            Self::Device(_) => media::is_connected(os_id),
+            Self::Synth(_) => true,
+        }
+    }
+}
+
 /// The live picture: the video surface and thread live as long as this does; the capture can be
 /// switched to another Source or Video format without recreating them.
 pub struct VideoPipeline {
-    capture: Option<DeviceCapture>,
+    capture: Option<Capture>,
     status: String,
     sources: Vec<SourceInfo>,
     /// The Source and Video format on screen.
@@ -96,7 +154,7 @@ impl VideoPipeline {
             paused_for_settings: false,
             reopening: None,
             status: "No input found.".into(),
-            sources: if started.is_ok() { media::list_sources() } else { Vec::new() },
+            sources: if synth_enabled() { synth_sources() } else if started.is_ok() { media::list_sources() } else { Vec::new() },
             slot,
             shared,
             video_thread: Some(video_thread),
@@ -138,7 +196,7 @@ impl VideoPipeline {
     /// listing opens each device, which would block here as long as the reopen does (#238), and
     /// the reopen brings a fresh list.
     pub fn refresh_sources(&mut self) {
-        if self.reopening.is_none() {
+        if self.reopening.is_none() && !synth_enabled() {
             self.sources = media::list_sources();
         }
     }
@@ -215,7 +273,7 @@ impl VideoPipeline {
         }
         // A capture another app took stays Source busy until the reopen says otherwise, rather
         // than showing another screen while it runs.
-        if let Some(code) = self.capture.as_ref().and_then(DeviceCapture::failure).filter(|code| media::is_busy(*code)) {
+        if let Some(code) = self.capture.as_ref().and_then(|c| c.failure()).filter(|code| media::is_busy(*code)) {
             self.open_error = Failed::from_open(&identity.name, &code.into()).error;
         }
         self.release();
@@ -227,7 +285,7 @@ impl VideoPipeline {
             .spawn(move || {
                 let _ = media::startup();
                 // Listing reads each device's formats: that's the first, slow open.
-                let sources = media::list_sources();
+                let sources = if synth_enabled() { synth_sources() } else { media::list_sources() };
                 let opened = open_capture(&sources, &os_id, choice, slot);
                 // Nobody waiting any more (released, switched, quit): the capture closes unstarted.
                 let _ = tx.send(Reopened { sources, opened });
@@ -263,9 +321,11 @@ impl VideoPipeline {
     pub fn observe(&self) -> Option<Observed> {
         let (identity, _) = self.wanted.as_ref()?;
         let started = self.started;
-        let failure = self.capture.as_ref().and_then(DeviceCapture::failure);
+        let failure = self.capture.as_ref().and_then(|c| c.failure());
+        let connected = self.capture.as_ref().is_some_and(|c| c.connected(&identity.os_id))
+            || (self.capture.is_none() && synth_enabled());
         Some(Observed {
-            connected: !failure.is_some_and(media::is_gone) && media::is_connected(&identity.os_id),
+            connected: !failure.is_some_and(media::is_gone) && connected,
             busy: matches!(self.open_error, Some(OpenError::Busy(_))) || failure.is_some_and(media::is_busy),
             since_start: started.map_or_else(Default::default, |t| t.elapsed()),
             since_frame: self.slot.last_put().filter(|t| started.is_some_and(|s| *t >= s)).map(|t| t.elapsed()),
@@ -387,7 +447,7 @@ impl VideoPipeline {
 
 /// A capture opened for a Source, not started yet.
 struct Opened {
-    capture: DeviceCapture,
+    capture: Capture,
     /// The device offers its own settings window.
     has_device_settings: bool,
 }
@@ -426,12 +486,18 @@ struct Reopened {
 /// the device, so the UI thread only calls it when that's quick (a Video format or Source picked).
 fn open_capture(sources: &[SourceInfo], os_id: &str, choice: VideoFormat, slot: Arc<FrameSlot<Frame>>) -> Result<Opened, Failed> {
     let info = sources.iter().find(|s| s.identity.os_id == os_id).ok_or_else(|| Failed::message("That input isn't connected.".into()))?;
+    if os_id == "synth://reel" {
+        let native = source::best_native(&info.formats, choice).ok_or_else(|| Failed::message("The synthetic source doesn't offer that.".into()))?;
+        let _ = native;
+        return synth::SynthCapture::start(slot).map(|capture| Opened { capture: Capture::Synth(capture), has_device_settings: false })
+            .map_err(|e| Failed::message(format!("The synthetic source didn't start: {e}")));
+    }
     let name = info.identity.name.clone();
     let native = source::best_native(&info.formats, choice).ok_or_else(|| Failed::message(format!("{name} doesn't offer {choice}.")))?;
     // Asked before Media Foundation opens the device: the check creates its DirectShow filter.
     let has_device_settings = device_settings::available(os_id);
     match DeviceCapture::open(os_id, name.clone(), native, slot) {
-        Ok(capture) => Ok(Opened { capture, has_device_settings }),
+        Ok(capture) => Ok(Opened { capture: Capture::Device(capture), has_device_settings }),
         Err(e) => Err(Failed { has_device_settings: Some(has_device_settings), ..Failed::from_open(&name, &e) }),
     }
 }
