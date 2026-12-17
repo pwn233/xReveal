@@ -41,7 +41,7 @@ fn synth_sources() -> Vec<SourceInfo> {
     vec![SourceInfo {
         identity: SourceIdentity { os_id: "synth://reel".into(), serial: None, model: None, name: "Synthetic reel".into() },
         external: true,
-        formats: vec![source::NativeFormat { width: 1280, height: 720, fps: 30.0, pixel: source::PixelKind::Nv12 }],
+        formats: vec![source::NativeFormat { width: 1280, height: 720, fps: synth::fps(), pixel: source::PixelKind::Nv12 }],
     }]
 }
 

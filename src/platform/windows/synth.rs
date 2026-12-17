@@ -22,8 +22,11 @@ const HEIGHT: usize = 720;
 /// The reel presents at a TRUE 30 fps (one slot per content frame), mirroring the harness's
 /// reel-30.mp4: frame generation then has real work (fill 30 -> 60), and the 60 fps capture
 /// can see the generated intermediates. A duplicated 60 fps feed would make the input claim
-/// the target already and every interpolation an identity.
-const FPS: f64 = 30.0;
+/// the target already and every interpolation an identity. `XREVEAL_SYNTH_FPS` overrides it
+/// for measurement — 60 fps content is the prototype's binding go/no-go case (#302).
+pub fn fps() -> f64 {
+    std::env::var("XREVEAL_SYNTH_FPS").ok().and_then(|v| v.parse().ok()).filter(|f| *f > 0.0).unwrap_or(30.0)
+}
 /// NV12: the Y plane, then the interleaved UV plane at half resolution.
 const Y_LEN: usize = WIDTH * HEIGHT;
 const FRAME_BYTES: usize = Y_LEN + Y_LEN / 2;
@@ -38,11 +41,12 @@ pub struct SynthCapture {
 }
 
 impl SynthCapture {
-    /// Starts rendering the synthetic signal into `slot` at 60 fps.
+    /// Starts rendering the synthetic signal into `slot` at the reel's rate.
     pub fn start(slot: Arc<FrameSlot<Frame>>) -> windows::core::Result<Self> {
+        let fps = fps();
         let stop = Arc::new(AtomicBool::new(false));
         let failure = Arc::new(Mutex::new(None));
-        let format = StreamFormat { pixel_format: PixelFormat::Nv12, width: WIDTH as u32, height: HEIGHT as u32, fps: FPS, decoded: false };
+        let format = StreamFormat { pixel_format: PixelFormat::Nv12, width: WIDTH as u32, height: HEIGHT as u32, fps, decoded: false };
         let thread_stop = stop.clone();
         let thread_failure = failure.clone();
         let thread = std::thread::Builder::new()
@@ -52,7 +56,7 @@ impl SynthCapture {
                 let t0 = host_seconds();
                 let mut n: u64 = 0;
                 loop {
-                    let target = t0 + (n as f64 + 1.0) / FPS;
+                    let target = t0 + (n as f64 + 1.0) / fps;
                     let rest = target - host_seconds();
                     if rest > 0.002 {
                         std::thread::sleep(Duration::from_secs_f64(rest - 0.0015));
@@ -63,7 +67,7 @@ impl SynthCapture {
                     if thread_stop.load(Ordering::Relaxed) {
                         break;
                     }
-                    render_content(n, &mut frame);
+                    render_content(n, fps, &mut frame);
                     let capture = host_seconds();
                     match make_sample(&frame, capture) {
                         Ok(sample) => {
@@ -87,7 +91,7 @@ impl SynthCapture {
     }
 
     pub fn description(&self) -> String {
-        "Synthetic reel · 1280x720 @ 30 · NV12 (developer signal)".into()
+        format!("Synthetic reel · 1280x720 @ {} · NV12 (developer signal)", fps().round() as i64)
     }
 
     pub fn failure(&self) -> Option<windows::core::HRESULT> {
@@ -125,16 +129,16 @@ fn make_sample(bytes: &[u8], capture: f64) -> windows::core::Result<IMFSample> {
         let sample: IMFSample = MFCreateSample()?;
         sample.AddBuffer(&buffer)?;
         let _ = sample.SetSampleTime((capture * 1e7) as i64);
-        let _ = sample.SetSampleDuration((1e7 / FPS) as i64);
+        let _ = sample.SetSampleDuration((1e7 / fps()) as i64);
         let _ = sample.DeleteItem(&MFSampleExtension_DeviceTimestamp);
         Ok(sample)
     }
 }
 
-/// Renders content frame `n` (30 fps; one slot per content frame) into `out` as NV12.
-fn render_content(n: u64, out: &mut [u8]) {
+/// Renders content frame `n` (one slot per content frame at `fps`) into `out` as NV12.
+fn render_content(n: u64, fps: f64, out: &mut [u8]) {
     let (y, uv) = out.split_at_mut(Y_LEN);
-    let t = (n as f64 / FPS) % LOOP_S; // content time, seconds
+    let t = (n as f64 / fps) % LOOP_S; // content time, seconds
     let content_frame = n as i64;
 
     // The picture is quantised to content frames; with generation on, the frame generator
