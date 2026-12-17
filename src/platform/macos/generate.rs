@@ -33,7 +33,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAMetalDrawable};
 
-use super::framegen::{Shaders, Sized, blend, copy, pre_pass};
+use super::framegen::{Shaders, Sized, Tier, blend, copy, pre_pass, tier};
 use super::super::surface::Tick;
 use super::{InFlight, Renderer, Texture, luma_step, record_gpu_time, with_luma};
 use crate::platform::macos::capture::PixelBuffer;
@@ -185,6 +185,8 @@ struct Generator<'s> {
     /// Which of `Sized::lum` is B's, and which of `Sized::block` is this pair's field.
     lum_b: usize,
     block_cur: usize,
+    /// The Quality candidate running (#302's prototype switch).
+    tier: Tier,
     link: Pacer,
     /// The last frame shown as with it Off, until the GPU is done with it.
     in_flight: Option<InFlight>,
@@ -269,6 +271,7 @@ impl<'s> Generator<'s> {
             schedule,
             lum_b: 0,
             block_cur: 0,
+            tier: tier(),
             link: Pacer::default(),
             in_flight: None,
             reported: false,
@@ -412,7 +415,7 @@ impl<'s> Generator<'s> {
         let (w, h) = (info.width, info.height);
         if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
             self.sized = None;
-            self.sized = Some(Sized::new(&r.target.device, w, h)?);
+            self.sized = Some(Sized::new(&r.target.device, w, h, self.tier)?);
             self.schedule.field_history = false;
             self.ahead = None;
         }
@@ -442,7 +445,7 @@ impl<'s> Generator<'s> {
         let before = (self.lum_b, self.block_cur, self.schedule.field_history);
         let (lum_b, field) = (1 - self.lum_b, 1 - self.field);
         let pair = pair.then_some((self.block_cur, self.schedule.field_history));
-        let flow_valid = pre_pass(self.shaders, command_buffer, sized, lum_b, [&planes.planes[0], &planes.planes[1]], info, pair, field)?;
+        let flow_valid = pre_pass(self.shaders, command_buffer, sized, lum_b, [&planes.planes[0], &planes.planes[1]], info, pair, field, self.tier)?;
         self.lum_b = lum_b;
         if flow_valid {
             self.block_cur = 1 - self.block_cur;
@@ -499,7 +502,7 @@ impl<'s> Generator<'s> {
                 let pair = self.schedule.has_pair();
                 let a = if pair { self.a_planes.as_ref().unwrap_or(b) } else { b };
                 let phase = if pair { phase } else { 1.0 };
-                blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, self.field, phase, self.schedule.flow_valid)?;
+                blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, self.field, phase, self.schedule.flow_valid, self.tier)?;
             }
             _ => return Ok(()),
         }
