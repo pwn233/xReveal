@@ -33,7 +33,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAMetalDrawable};
 
-use super::framegen::{Shaders, Sized, Tier, blend, copy, pre_pass, tier};
+use super::framegen::{Shaders, Sized, Tier, blend, copy, pre_pass, tier_for};
 use super::super::surface::Tick;
 use super::{InFlight, Renderer, Texture, luma_step, record_gpu_time, with_luma};
 use crate::platform::macos::capture::PixelBuffer;
@@ -211,7 +211,7 @@ struct Ahead {
 
 /// Runs Frame generation until it turns Off or the slot closes.
 pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<VideoShared>, shaders: &Shaders) -> Result<Ended, String> {
-    let mut g = Generator::new(shaders);
+    let mut g = Generator::new(shaders, lock(&shared.framegen).quality);
     loop {
         let (on, screen_hz, minimised) = {
             let framegen = lock(&shared.framegen);
@@ -220,6 +220,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         if !on {
             g.leave(r);
             return Ok(Ended::Off);
+        }
+        // The Quality applies live (#303): the next pair is made by the new tier, the lock and
+        // the hold untouched. The developer override (`XREVEAL_FG_TIER`) still wins.
+        let tier = tier_for(lock(&shared.framegen).quality);
+        if tier != g.tier {
+            g.set_quality(tier);
         }
         if screen_hz > 0.0 {
             g.schedule.refresh_hz = screen_hz;
@@ -258,7 +264,7 @@ fn capture_of(frame: &PixelBuffer) -> Capture {
 }
 
 impl<'s> Generator<'s> {
-    fn new(shaders: &'s Shaders) -> Self {
+    fn new(shaders: &'s Shaders, quality: crate::setup::Quality) -> Self {
         let mut schedule = Schedule::new(CACurrentMediaTime());
         // A generated frame reaches the screen half a refresh to two refreshes after its wake, as
         // fast as the GPU finishes it (#265): each lock's stated lag is measured, not assumed.
@@ -271,12 +277,26 @@ impl<'s> Generator<'s> {
             schedule,
             lum_b: 0,
             block_cur: 0,
-            tier: tier(),
+            tier: tier_for(quality),
             link: Pacer::default(),
             in_flight: None,
             reported: false,
             field: 0,
             ahead: None,
+        }
+    }
+
+    /// The Quality changed in the drawer (#303): it applies at the next pair. The field textures
+    /// are remade for the new tier (the size-change path), and what the old field held counts for
+    /// nothing — one refresh blends as a plain crossfade. The lock, the hold and the sound delay
+    /// don't change.
+    fn set_quality(&mut self, tier: Tier) {
+        if tier != self.tier {
+            self.tier = tier;
+            self.sized = None;
+            self.schedule.field_history = false;
+            self.schedule.flow_valid = false;
+            self.ahead = None;
         }
     }
 

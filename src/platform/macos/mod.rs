@@ -223,12 +223,19 @@ impl VideoPipeline {
     }
 
     /// Hands Frame generation's setting to the video thread (#265). Display links need macOS 14:
-    /// before it, it stays Off (and its row is hidden).
-    pub fn set_frame_generation(&self, on: bool, target: Option<u32>) {
+    /// before it, it stays Off (and its row is hidden). The Quality applies live (#303).
+    pub fn set_frame_generation(&self, on: bool, target: Option<u32>, quality: crate::setup::Quality) {
         let on = on && frame_generation_supported();
         let mut shared = lock(&self.shared.framegen);
         shared.on = on;
         shared.target = target.map(f64::from);
+        shared.quality = quality;
+    }
+
+    /// Whether this machine can hold Fine motion (§4's probe). macOS doesn't probe yet: `None`
+    /// keeps the chip offered, and the M3's hands-on measurement decides its hiding (#307).
+    pub fn fine_motion(&self) -> Option<bool> {
+        lock(&self.shared.framegen).fine_ok
     }
 
     /// The refresh rate Frame generation last saw, once it has run.

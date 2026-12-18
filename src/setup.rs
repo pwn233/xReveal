@@ -69,6 +69,11 @@ pub struct Setup {
     /// Missing means the refresh.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_generation_target: Option<u32>,
+    /// Frame generation's engine (#303): whose shaders make the in-between frames. xReveal's own
+    /// shaders everywhere by default; a vendor's only where the hardware exists (ADR 0004).
+    pub frame_generation_engine: Engine,
+    /// How xReveal's engine makes them, while Frame generation is On (#298, #302).
+    pub frame_generation_quality: Quality,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -96,6 +101,8 @@ impl Default for Setup {
             stay_awake: false,
             frame_generation: false,
             frame_generation_target: None,
+            frame_generation_engine: Engine::Ours,
+            frame_generation_quality: Quality::Flow,
             updates: crate::update::Updates::default(),
         }
     }
@@ -148,6 +155,70 @@ impl WindowMode {
             WindowMode::Windowed => "Windowed",
             WindowMode::Borderless => "Borderless",
             WindowMode::Fullscreen => "Fullscreen",
+        }
+    }
+}
+
+/// Frame generation's engine (#303, ADR 0004): whose shaders make the in-between frames. The
+/// cadence lock, the game clock, the hold and the Target are xReveal's under every one of them;
+/// a vendor engine only fills the picture, at twice the game's rate. XeSS FG isn't offered: its
+/// provider owns the presentation, and the per-refresh phase-true drawing is a contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// xReveal's own shaders, on every OS and GPU.
+    #[default]
+    Ours,
+    /// NVIDIA DLSS FG: RTX 40 and later, Windows.
+    Dlss,
+    /// AMD FSR 3 FG: any DX12 GPU, Windows.
+    Fsr,
+    /// Apple's MetalFX Frame Interpolation: Apple Silicon, macOS 14 and later.
+    MetalFx,
+}
+
+impl Engine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Ours => "xReveal",
+            Engine::Dlss => "DLSS",
+            Engine::Fsr => "FSR 3",
+            Engine::MetalFx => "MetalFX",
+        }
+    }
+}
+
+/// How xReveal's engine makes the in-between frames while Frame generation is On (#298, #302).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// The motion-guarded crossfade: the cheapest, motion looks softer.
+    Blend,
+    /// The motion search and two-way warp (ADR 0003). The default.
+    #[default]
+    Flow,
+    /// The finer motion search: the sharpest, only on machines that can hold it.
+    Fine,
+}
+
+impl Quality {
+    /// The order the Quality chips offer, in.
+    pub const OFFERED: &'static [Quality] = &[Quality::Blend, Quality::Flow, Quality::Fine];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Blend => "Blend",
+            Quality::Flow => "Flow",
+            Quality::Fine => "Fine motion",
+        }
+    }
+
+    /// The chip's hint (§2.3), measured in #302.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Quality::Blend => "Crossfades the last two frames. The cheapest; motion looks softer.",
+            Quality::Flow => "Follows the motion and warps it. The balance of cost and sharpness.",
+            Quality::Fine => "A finer motion search. The sharpest; shown only on machines that can hold it.",
         }
     }
 }
@@ -685,6 +756,21 @@ mod tests {
         assert!(!dir.file().with_extension("toml.tmp").exists());
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("version = 1"), "{text}");
+    }
+
+    #[test]
+    fn the_engine_and_quality_keys_round_trip_with_their_defaults() {
+        assert_eq!(Setup::default().frame_generation_engine, Engine::Ours);
+        assert_eq!(Setup::default().frame_generation_quality, Quality::Flow);
+        let dir = TempDir::new("engine");
+        std::fs::write(dir.file(), "frame-generation-engine = \"fsr\"\nframe-generation-quality = \"blend\"\n").unwrap();
+        let Loaded::Setup(setup) = load(&dir.file()) else { panic!("should load") };
+        assert_eq!(setup.frame_generation_engine, Engine::Fsr);
+        assert_eq!(setup.frame_generation_quality, Quality::Blend);
+        // Labels, for the drawer chips and the performance box's quiet line.
+        assert_eq!((Engine::Dlss.label(), Engine::Fsr.label(), Engine::MetalFx.label()), ("DLSS", "FSR 3", "MetalFX"));
+        assert_eq!(Quality::OFFERED, &[Quality::Blend, Quality::Flow, Quality::Fine]);
+        assert_eq!((Quality::Blend.label(), Quality::Flow.label(), Quality::Fine.label()), ("Blend", "Flow", "Fine motion"));
     }
 
     #[test]

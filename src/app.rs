@@ -791,12 +791,26 @@ impl XReveal {
         }
     }
 
-    /// Hands the Frame generation setting to the video thread (#265).
+    /// Hands the Frame generation setting to the video thread (#265, #303). The engine is xReveal's
+    /// unless a vendor one is offered; today only xReveal's exists, so a remembered vendor engine
+    /// (a setup carried to another machine) runs xReveal's for the session and keeps its key.
     fn apply_frame_generation(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
-            video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target);
+            let engine = self.store.setup.frame_generation_engine;
+            let quality = if engine == crate::setup::Engine::Ours { self.store.setup.frame_generation_quality } else { crate::setup::Quality::Flow };
+            video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target, quality);
         }
+    }
+
+    /// What the Fine-motion probe said (§4): `None` until the video thread has probed. Vendor
+    /// engines are hidden with the same mechanism once they exist (#307 builds them).
+    fn fine_motion(&self) -> Option<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(video) = &self.video {
+            return video.fine_motion();
+        }
+        None
     }
 
     /// Twice a second: Frame generation's sound delay follows its lock (it changes only when the
@@ -1017,6 +1031,9 @@ impl XReveal {
             stay_awake: setup.stay_awake,
             frame_generation: setup.frame_generation,
             frame_generation_target: setup.frame_generation_target,
+            frame_generation_engine: setup.frame_generation_engine,
+            frame_generation_quality: setup.frame_generation_quality,
+            fine_motion: self.fine_motion(),
             frame_generation_refresh: self.frame_generation_refresh(),
             frame_generation_available: crate::platform::frame_generation_supported(),
             frame_generation_state: self.frame_generation_state(),
@@ -1925,6 +1942,10 @@ impl XReveal {
                 self.store.update(|s| s.frame_generation = on);
                 self.apply_frame_generation();
             }
+            DrawerEvent::FrameGenerationQuality(quality) => {
+                self.store.update(|s| s.frame_generation_quality = quality);
+                self.apply_frame_generation();
+            }
             DrawerEvent::FrameGenerationTarget(target) => {
                 self.store.update(|s| s.frame_generation_target = target);
                 self.apply_frame_generation();
@@ -2223,6 +2244,12 @@ impl XReveal {
             strip: self.hiccups.strip(now),
             to_picture: crate::video::time_to_picture(crate::video::FIRST_PRESENT.get().copied(), crate::video::ACCESS_GRANTED.get().copied()),
             frame_generation: self.frame_generation_state().rates(),
+            // What makes the in-betweens while Frame generation is On: xReveal's Quality, or a
+            // vendor engine's label (#303). Only xReveal's engine exists today.
+            frame_generation_maker: self.frame_generation_state().rates().map(|_| match self.store.setup.frame_generation_engine {
+                crate::setup::Engine::Ours => self.store.setup.frame_generation_quality.label().to_owned(),
+                engine => engine.label().to_owned(),
+            }),
         }
     }
 }

@@ -26,7 +26,7 @@ pub use nav::bind_keys;
 
 use crate::audio::AudioModel;
 use crate::permission::{Access, Privacy};
-use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
+use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Engine, Look, Quality, StatsBox, ThemeChoice, WindowMode};
 use crate::source::{self, SourceIdentity, SourceInfo, VideoFormat};
 use crate::theme::{self, mono_family};
 use crate::video::picture::{Adjustments, Choice, ColourRange, ColourSpace, FillMode, PictureSettings, TargetRatio};
@@ -117,6 +117,11 @@ pub struct DrawerModel {
     pub frame_generation: bool,
     /// Its Target in fps (`None`: the refresh), and the refresh it last saw, for the warning.
     pub frame_generation_target: Option<u32>,
+    /// Its engine (#303) and — for xReveal's — how it makes the in-between frames.
+    pub frame_generation_engine: Engine,
+    pub frame_generation_quality: Quality,
+    /// What the Fine-motion probe said (§4): `None` until probed, `Some(false)` hides the chip.
+    pub fine_motion: Option<bool>,
     pub frame_generation_refresh: Option<f64>,
     /// This OS can run it (macOS 14 and later; #265). Without it the row isn't shown.
     pub frame_generation_available: bool,
@@ -159,6 +164,8 @@ pub enum DrawerEvent {
     FrameGeneration(bool),
     /// Its **Target** changed: a rate in fps, or `None` for the refresh.
     FrameGenerationTarget(Option<u32>),
+    /// Frame generation's **Quality** changed (#303): how xReveal's engine makes the in-betweens.
+    FrameGenerationQuality(Quality),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -797,6 +804,7 @@ impl SettingsDrawer {
     }
 
     /// Frame generation, On / Off, with a second hint line that follows what it's doing (§2.3).
+    /// While it's On, the Quality and the Target sit under it in one indented block (§2.3, #303).
     fn frame_generation_setting(&self, cx: &mut Context<Self>) -> AnyElement {
         let on_off = chips(
             "frame-generation",
@@ -805,8 +813,70 @@ impl SettingsDrawer {
             cx.listener(|this, i: &usize, _, cx| this.set_frame_generation(*i == 0, cx)),
         );
         let line = if self.model.frame_generation { crate::video::framegen::hint_line(self.model.frame_generation_state) } else { None };
-        let target = self.model.frame_generation.then(|| self.frame_generation_target(cx));
-        setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, target)
+        let under = self.model.frame_generation.then(|| self.frame_generation_options(cx));
+        setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, under)
+    }
+
+    /// What Frame generation offers while it's On: the Quality (xReveal's engine; a vendor engine
+    /// would replace it) and the Target.
+    fn frame_generation_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = theme::palette();
+        let focused = nav::focused("Quality") || nav::focused("Target") || nav::focused("Custom target");
+        div()
+            .mt_1()
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(if focused { pal.accent } else { pal.line })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.frame_generation_quality(cx))
+            .child(self.frame_generation_target(cx))
+            .into_any_element()
+    }
+
+    /// The Quality chips (#303): how xReveal's engine makes the in-between frames. Fine motion
+    /// appears only while the machine can hold it (§4's probe); a saved Fine on a machine that
+    /// can't shows Flow chosen and says why. With a vendor engine chosen the row is hidden.
+    fn frame_generation_quality(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.model.frame_generation_engine != Engine::Ours {
+            return div().into_any_element();
+        }
+        let fine_hidden = self.model.fine_motion == Some(false);
+        let offered: Vec<Quality> = Quality::OFFERED.iter().copied().filter(|q| !fine_hidden || *q != Quality::Fine).collect();
+        // A Fine the machine can't hold runs Flow for the session: show Flow chosen.
+        let effective = if fine_hidden && self.model.frame_generation_quality == Quality::Fine { Quality::Flow } else { self.model.frame_generation_quality };
+        let at = offered.iter().position(|q| *q == effective).unwrap_or(1);
+        let names: Vec<&str> = offered.iter().map(|q| q.label()).collect();
+        let which = chips(
+            "frame-generation-quality",
+            &names,
+            at,
+            cx.listener(|this, i: &usize, _, cx| {
+                let offered = Quality::OFFERED.iter().copied().filter(|q| this.model.fine_motion != Some(false) || *q != Quality::Fine).collect::<Vec<_>>();
+                if let Some(q) = offered.get(*i) {
+                    this.set_frame_generation_quality(*q, cx);
+                }
+            }),
+        );
+        let note = (fine_hidden && self.model.frame_generation_quality == Quality::Fine).then(|| warn("Fine motion needs a stronger GPU than this one; it's saved for a machine that has one.".into()));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Quality"))
+            .child(which)
+            .child(hint(effective.hint()))
+            .children(note)
+            .into_any_element()
+    }
+
+    fn set_frame_generation_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if quality != self.model.frame_generation_quality {
+            self.model.frame_generation_quality = quality;
+            cx.emit(DrawerEvent::FrameGenerationQuality(quality));
+            cx.notify();
+        }
     }
 
     /// Frame generation's Target, inside its setting while it's On: Your refresh, or a Custom
@@ -822,12 +892,7 @@ impl SettingsDrawer {
             cx.listener(|this, i: &usize, _, cx| this.choose_frame_generation_target(*i == 1, cx)),
         );
         let warning = target.zip(self.model.frame_generation_refresh).and_then(|(fps, hz)| crate::video::framegen::target_warning(fps, hz));
-        let focused = nav::focused("Target") || nav::focused("Custom target");
         div()
-            .mt_1()
-            .pl(px(8.))
-            .border_l_2()
-            .border_color(if focused { pal.accent } else { pal.line })
             .flex()
             .flex_col()
             .gap_2()

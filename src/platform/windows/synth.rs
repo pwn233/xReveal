@@ -37,7 +37,6 @@ pub struct SynthCapture {
     stop: Arc<AtomicBool>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
     failure: Arc<Mutex<Option<windows::core::Error>>>,
-    format: StreamFormat,
 }
 
 impl SynthCapture {
@@ -83,7 +82,7 @@ impl SynthCapture {
                 }
             })
             .map_err(|e| windows::core::Error::new(windows::core::HRESULT(-2147024894), format!("could not start the synthetic source: {e}")))?;
-        Ok(Self { stop, thread: Mutex::new(Some(thread)), failure, format })
+        Ok(Self { stop, thread: Mutex::new(Some(thread)), failure })
     }
 
     pub fn begin(&self) -> windows::core::Result<()> {

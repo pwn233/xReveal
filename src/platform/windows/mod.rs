@@ -407,10 +407,18 @@ impl VideoPipeline {
 
     /// Timing for the Stats overlay.
     /// Frame generation on or off (#265): the video thread follows within a refresh or a frame.
-    pub fn set_frame_generation(&self, on: bool, target: Option<u32>) {
+    /// The Quality applies live too (#303): the Generator rebuilds its textures within a pair.
+    pub fn set_frame_generation(&self, on: bool, target: Option<u32>, quality: crate::setup::Quality) {
         let mut shared = lock(&self.shared.framegen);
         shared.on = on;
         shared.target = target.map(f64::from);
+        shared.quality = quality;
+    }
+
+    /// Whether this machine can hold Fine motion (§4's probe): `None` until the video thread has
+    /// probed it, `Some(false)` when it can't — the Quality chip hides and the session uses Flow.
+    pub fn fine_motion(&self) -> Option<bool> {
+        lock(&self.shared.framegen).fine_ok
     }
 
     /// The refresh rate Frame generation last saw, once it has run.

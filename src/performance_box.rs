@@ -150,6 +150,9 @@ pub struct Reading {
     pub to_picture: Option<(&'static str, Duration)>,
     /// While Frame generation is On and locked (#265): the Game frame rate and the shown rate.
     pub frame_generation: Option<(f64, f64)>,
+    /// While it's On (#303): what makes the in-between frames — xReveal's Quality ("Flow") or a
+    /// vendor engine's label ("DLSS") — named on the Verdict and Table picture lines.
+    pub frame_generation_maker: Option<String>,
 }
 
 /// How a piece of text is coloured.
@@ -237,8 +240,14 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
         None => summary.fps.map_or_else(dash, whole),
     };
     let picture = reading.picture.as_ref();
-    // `1080p60 · USB2 Video`.
-    let picture_line = || picture.map_or_else(dash, |p| format!("{}{} · {}", size(p.format), whole(p.format.fps), p.device));
+    // `1080p60 · USB2 Video`, naming what makes the in-betweens while Frame generation is On.
+    let picture_line = || {
+        let base = picture.map_or_else(dash, |p| format!("{}{} · {}", size(p.format), whole(p.format.fps), p.device));
+        match &reading.frame_generation_maker {
+            Some(maker) => Some(format!("{base} · {maker}")),
+            None => Some(base),
+        }
+    };
     let hiccup_tone = if some { Tone::Warn } else { Tone::Dim };
     match shows.style {
         BoxStyle::OneLine => {
@@ -269,7 +278,11 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
                 quiet.push(format!("{fps} fps"));
             }
             if shows.format {
-                quiet.push(picture.map_or_else(dash, |p| format!("{} · {}", size(p.format), p.device)));
+                let base = picture.map_or_else(dash, |p| format!("{} · {}", size(p.format), p.device));
+                quiet.push(match &reading.frame_generation_maker {
+                    Some(maker) => format!("{base} · {maker}"),
+                    None => base,
+                });
             }
             let part = summary.arrival_to_screen.map_or_else(dash, |(p50, _)| format!("{} ms", whole(p50)));
             View::Verdict {
@@ -300,7 +313,7 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
                 meters.push(Meter::Hiccups { marks, value: hiccup_text(reading.hiccups), tone: hiccup_tone });
             }
             if shows.format {
-                meters.push(Meter::Picture(picture_line()));
+                meters.push(Meter::Picture(picture_line().unwrap_or_else(dash)));
             }
             View::Meters(meters)
         }
@@ -323,7 +336,7 @@ pub fn view(reading: &Reading, shows: StatsBox) -> View {
                 rows.push(row("Hiccups", (hiccup_text(reading.hiccups), Some("· last min".into())), false, tone));
             }
             if shows.format {
-                rows.push(row("Picture", (picture_line(), None), false, Tone::Text));
+                rows.push(row("Picture", (picture_line().unwrap_or_else(dash), None), false, Tone::Text));
             }
             // From launch it reads as how long xReveal took to start; after a wait for Camera
             // access it's timed from the grant and says so (#113).
@@ -565,6 +578,7 @@ mod tests {
             strip: [Count::default(); CELLS],
             to_picture: crate::video::time_to_picture(Some(Duration::from_millis(480)), None),
             frame_generation: None,
+            frame_generation_maker: None,
         }
     }
 

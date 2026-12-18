@@ -35,6 +35,13 @@ pub struct FrameGenShared {
     pub on: bool,
     /// The Target in fps, or `None` to fill the refresh (the UI writes it).
     pub target: Option<f64>,
+    /// How xReveal's engine makes the in-between frames (#303; the UI writes it, the video thread
+    /// follows within a pair — it may force this down to Flow when the probe hides Fine motion).
+    pub quality: crate::setup::Quality,
+    /// Whether this machine can hold Fine motion: `None` until a probe ran, `Some(false)` when its
+    /// pre-pass missed the budget (§4) so the chip hides and the quality falls back to Flow (the
+    /// video thread writes it after probing).
+    pub fine_ok: Option<bool>,
     /// The monitor's refresh rate while it runs, for the Target row's warning (the video thread
     /// writes it; 0 until known).
     pub refresh_hz: f64,

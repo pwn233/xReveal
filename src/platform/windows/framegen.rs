@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use windows::Win32::Foundation::S_FALSE;
 use windows::Win32::Graphics::Direct3D::D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -38,9 +39,9 @@ const SHADER: &str = include_str!("framegen.hlsl");
 /// source) covers a fast camera spin; with four it locked onto a repeating pattern instead (#265).
 const LEVELS: usize = 5;
 
-/// The Quality candidate this build runs (#302's prototype): today's Flow, the motion-guarded
-/// blend, or Fine motion. `XREVEAL_FG_TIER` picks it (`blend`, `flow`, `fine`; Flow when unset) —
-/// the prototype's switch, until #303's build makes it a drawer setting.
+/// The Quality candidate this build runs (#302's prototype, #303's setting): today's Flow, the
+/// motion-guarded blend, or Fine motion. The drawer's Quality picks it; `XREVEAL_FG_TIER` still
+/// overrides it (`blend`, `flow`, `fine`) as the developer switch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tier {
     /// Blend: no motion search. The pre-pass shrinks to the stats kernel; every in-between frame
@@ -53,11 +54,24 @@ pub(super) enum Tier {
     Fine,
 }
 
-fn tier() -> Tier {
+impl From<crate::setup::Quality> for Tier {
+    fn from(quality: crate::setup::Quality) -> Self {
+        match quality {
+            crate::setup::Quality::Blend => Tier::Blend,
+            crate::setup::Quality::Flow => Tier::Flow,
+            crate::setup::Quality::Fine => Tier::Fine,
+        }
+    }
+}
+
+/// The tier the video thread runs: the shared Quality, unless the developer override says
+/// otherwise.
+fn tier_for(quality: crate::setup::Quality) -> Tier {
     match std::env::var("XREVEAL_FG_TIER").ok().as_deref() {
         Some("blend") => Tier::Blend,
         Some("fine") => Tier::Fine,
-        _ => Tier::Flow,
+        Some("flow") => Tier::Flow,
+        _ => quality.into(),
     }
 }
 
@@ -65,6 +79,62 @@ fn tier() -> Tier {
 pub(super) enum Ended {
     Closed,
     Off,
+}
+
+/// The Fine-motion budget (§4): the fine pre-pass's median per game frame at 1080p, over which
+/// the Quality chip hides and the session falls back to Flow. The rig measured 2.99 ms worst case
+/// all-moving (#302) and 0.97 ms on the reel's mixed content; 2.5 ms of budget leaves the blend
+/// and the presentation their room inside 20%.
+const FINE_BUDGET_MS: f64 = 2.5;
+
+/// The one-shot Fine-motion probe (§4, #303): 24 timed pairs of the fine pre-pass at 1080p on the
+/// real device, wall clock around a completing query, median per pair. Runs once, while Frame
+/// generation is still finding its cadence, so the frames it would have generated don't matter
+/// yet. `None` on any failure — Fine then stays offered (the M3 decides its own by hands-on).
+fn probe_fine(r: &Renderer, shaders: &Shaders) -> Option<f64> {
+    let (w, h) = (1920u32, 1080u32);
+    let sized = Sized::new(&r.device, w, h, Tier::Fine).ok()?;
+    let planes = Planes::new(&r.device, Layout::Nv12, w, h).ok()?;
+    // Content the search can chew on; its cost doesn't depend on what it finds.
+    let luma = (0..h as usize).map(|row| (row * 7 % 235) as u8).collect::<Vec<_>>();
+    let chroma = vec![128u8; (w * h / 2) as usize];
+    super::write_rows(&r.context, &planes.textures[0], &luma, w as usize, w as usize, h as usize).ok()?;
+    super::write_rows(&r.context, &planes.textures[1], &chroma, w as usize, w as usize, (h / 2) as usize).ok()?;
+    let info = FrameInfo { width: w, height: h, layout: Layout::Nv12, os_squeezed: false };
+
+    let query_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+    let mut query: Option<ID3D11Query> = None;
+    unsafe { r.device.CreateQuery(&query_desc, Some(&mut query)) }.ok()?;
+    let Some(query) = query else { return None };
+
+    // Eight pairs warm the shaders up untimed; the median of the next 24 is the machine's number.
+    let mut times = Vec::with_capacity(24);
+    for pair in 0..32 {
+        let timed = pair >= 8;
+        let start = timed.then(std::time::Instant::now);
+        let lum_b = pair % 2;
+        let other = 1 - lum_b;
+        let result = pre_pass(shaders, &r.context, &r.pass.bilinear, &sized, lum_b, &planes, info, Some((other, true)), Tier::Fine);
+        result.ok()?;
+        unsafe {
+            r.context.End(&query);
+            r.context.Flush();
+        }
+        // Wait for the batch to actually finish, so the clock covers the GPU's work. `Ok(())` is
+        // S_OK; `S_FALSE` comes back as the error code while the query is still running.
+        loop {
+            match unsafe { r.context.GetData(&query, None, 0, 0) } {
+                Ok(()) => break,
+                Err(error) if error.code() == S_FALSE => std::thread::yield_now(),
+                Err(_) => return None,
+            }
+        }
+        if let Some(start) = start {
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    Some(times[times.len() / 2])
 }
 
 /// The pre-pass's compute shaders and the video pass's blend mode, compiled once.
@@ -329,7 +399,17 @@ struct Generator<'s> {
 
 /// Runs Frame generation until it turns Off or the slot closes.
 pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoShared>, shaders: &Shaders) -> Result<Ended> {
-    let mut g = Generator::new(shaders);
+    // The Fine-motion probe (§4) runs once, before anything generates: over budget, Fine hides
+    // and a session that asked for it uses Flow.
+    if lock(&shared.framegen).fine_ok.is_none() {
+        let fine_ms = probe_fine(r, shaders);
+        let mut fg = lock(&shared.framegen);
+        fg.fine_ok = Some(fine_ms.is_some_and(|ms| ms <= FINE_BUDGET_MS));
+        if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
+            fg.quality = crate::setup::Quality::Flow;
+        }
+    }
+    let mut g = Generator::new(shaders, lock(&shared.framegen).quality);
     r.pending.clear();
     loop {
         if !lock(&shared.framegen).on {
@@ -338,6 +418,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
             // Its textures go back to the driver now, not ~5 s later (#239): Off has none.
             super::trim(&r.device, &r.context);
             return Ok(Ended::Off);
+        }
+        // The Quality applies live (#303): the next pair is made by the new tier, the lock and
+        // the hold untouched. The developer override (`XREVEAL_FG_TIER`) still wins.
+        let tier = tier_for(lock(&shared.framegen).quality);
+        if tier != g.tier {
+            g.set_quality(tier);
         }
         g.refresh.follow(r);
         g.schedule.refresh_hz = g.refresh.hz;
@@ -371,7 +457,7 @@ fn capture_of(frame: &Frame) -> Capture {
 }
 
 impl<'s> Generator<'s> {
-    fn new(shaders: &'s Shaders) -> Self {
+    fn new(shaders: &'s Shaders, quality: crate::setup::Quality) -> Self {
         Self {
             shaders,
             sized: None,
@@ -379,12 +465,25 @@ impl<'s> Generator<'s> {
             schedule: Schedule::new(host_seconds()),
             lum_b: 0,
             block_cur: 0,
-            tier: tier(),
+            tier: tier_for(quality),
             refresh: Refresh { hz: 60.0, checked: None },
             pending: VecDeque::new(),
             last_sync: None,
             period: 0.0,
             reported: false,
+        }
+    }
+
+    /// The Quality changed in the drawer (#303): it applies at the next pair. The field textures
+    /// are remade for the new tier (the size-change path in `take_in`), and what the old field
+    /// held counts for nothing — one refresh blends as a plain crossfade, exactly as when the
+    /// cadence hasn't locked. The lock, the hold and the sound delay don't change.
+    fn set_quality(&mut self, tier: Tier) {
+        if tier != self.tier {
+            self.tier = tier;
+            self.sized = None;
+            self.schedule.field_history = false;
+            self.schedule.flow_valid = false;
         }
     }
 
@@ -962,6 +1061,43 @@ mod gpu_tests {
             }
         }
         (y, vec![128u8; (W * H / 2) as usize])
+    }
+
+    #[test]
+    fn the_quality_applies_live_at_the_next_pair() {
+        // #303: the drawer's Quality reaches the Generator mid-run — the tier changes, the field
+        // textures are marked for remaking, and the next pair still follows the motion.
+        let (device, context) = create_device_of(D3D_DRIVER_TYPE_WARP).expect("WARP device");
+        let shaders = Shaders::new(&device, &compile_all().expect("Frame generation's shaders compile")).unwrap();
+        let mut g = Generator::new(&shaders, crate::setup::Quality::Flow);
+        assert_eq!(g.tier, Tier::Flow);
+        g.set_quality(Tier::Fine);
+        assert_eq!(g.tier, Tier::Fine);
+        assert!(g.sized.is_none(), "the field textures are remade for the new tier");
+        assert!(!g.schedule.field_history && !g.schedule.flow_valid, "what the old field held counts for nothing");
+        g.set_quality(Tier::Fine);
+        assert_eq!(g.tier, Tier::Fine, "no change, no rebuild");
+        // And after the switch, the fine chain still blends the moving patch halfway.
+        let pass = VideoPass::new(&device).unwrap();
+        let info = FrameInfo { width: W, height: H, layout: Layout::Nv12, os_squeezed: false };
+        let settings = PictureSettings { target_ratio: TargetRatio(W as f64 / H as f64), ..Default::default() };
+        let plan = picture::plan(info, &settings, (W as f64, H as f64));
+        let sized = Sized::new(&device, W, H, g.tier).unwrap();
+        let (a, b, middle) = (planes(&device, &context, &picture(80)), planes(&device, &context, &picture(88)), planes(&device, &context, &picture(84)));
+        let out = target(&device);
+        let today = |p: &Planes| {
+            pass.encode(&context, &out.view, p, &plan).unwrap();
+            read(&device, &context, &out)
+        };
+        let real_middle = today(&middle);
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 0, &a, info, None, Tier::Fine).unwrap();
+        pre_pass(&shaders, &context, &pass.bilinear, &sized, 1, &b, info, Some((0, false)), Tier::Fine).unwrap();
+        blend(&shaders, &pass, &context, &out.view, &plan, &a, &b, &sized, 0.5, true, Tier::Fine).unwrap();
+        let flow = read(&device, &context, &out);
+        blend(&shaders, &pass, &context, &out.view, &plan, &a, &b, &sized, 0.5, false, Tier::Fine).unwrap();
+        let plain = read(&device, &context, &out);
+        let (flow_error, blend_error) = (mean_diff(&flow, &real_middle), mean_diff(&plain, &real_middle));
+        assert!(flow_error < blend_error * 0.35, "after the switch: {flow_error:.2} levels off, a plain blend {blend_error:.2}");
     }
 
     #[test]

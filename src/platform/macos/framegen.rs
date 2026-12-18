@@ -37,11 +37,24 @@ pub(super) enum Tier {
     Fine,
 }
 
-pub(super) fn tier() -> Tier {
+impl From<crate::setup::Quality> for Tier {
+    fn from(quality: crate::setup::Quality) -> Self {
+        match quality {
+            crate::setup::Quality::Blend => Tier::Blend,
+            crate::setup::Quality::Flow => Tier::Flow,
+            crate::setup::Quality::Fine => Tier::Fine,
+        }
+    }
+}
+
+/// The tier the video thread runs: the shared Quality, unless the developer override says
+/// otherwise.
+pub(super) fn tier_for(quality: crate::setup::Quality) -> Tier {
     match std::env::var("XREVEAL_FG_TIER").ok().as_deref() {
         Some("blend") => Tier::Blend,
         Some("fine") => Tier::Fine,
-        _ => Tier::Flow,
+        Some("flow") => Tier::Flow,
+        _ => quality.into(),
     }
 }
 
