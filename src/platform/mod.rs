@@ -322,3 +322,12 @@ pub fn frame_generation_supported() -> bool {
     #[cfg(not(target_os = "macos"))]
     true
 }
+
+/// Whether the machine can hold the FSR 3 engine (#303): the vendor runtime beside the exe
+/// resolves and a D3D12 device opens. Windows only; cached for the process.
+pub fn fsr_available() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::fsr::available();
+    #[cfg(not(target_os = "windows"))]
+    false
+}

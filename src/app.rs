@@ -791,15 +791,25 @@ impl XReveal {
         }
     }
 
-    /// Hands the Frame generation setting to the video thread (#265, #303). The engine is xReveal's
-    /// unless a vendor one is offered; today only xReveal's exists, so a remembered vendor engine
-    /// (a setup carried to another machine) runs xReveal's for the session and keeps its key.
+    /// Hands the Frame generation setting to the video thread (#265, #303). A vendor engine runs
+    /// only where it's offered (#303's hiding rule): a remembered engine this machine can't run —
+    /// FSR 3 without its runtime, DLSS without an RTX 40+, MetalFX on a PC — falls back to
+    /// xReveal's for the session and keeps its key.
     fn apply_frame_generation(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
-            let engine = self.store.setup.frame_generation_engine;
+            let engine = self.engine_in_use();
             let quality = if engine == crate::setup::Engine::Ours { self.store.setup.frame_generation_quality } else { crate::setup::Quality::Flow };
             video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target, quality);
+        }
+    }
+
+    /// The engine that actually runs: the remembered one, unless this machine can't hold it.
+    /// Only FSR 3 has an integration so far; DLSS and MetalFX run xReveal's until theirs land.
+    fn engine_in_use(&self) -> crate::setup::Engine {
+        match self.store.setup.frame_generation_engine {
+            crate::setup::Engine::Fsr if crate::platform::fsr_available() => crate::setup::Engine::Fsr,
+            _ => crate::setup::Engine::Ours,
         }
     }
 

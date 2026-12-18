@@ -9,6 +9,7 @@ mod device_settings;
 pub mod http;
 pub mod icon;
 pub mod install;
+pub mod fsr;
 pub mod media;
 mod render;
 pub mod screens;
