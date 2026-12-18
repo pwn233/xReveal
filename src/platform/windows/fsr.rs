@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS};
+use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::core::{PCSTR, PCWSTR};
 use windows_core::Interface;
@@ -85,6 +85,11 @@ impl Api {
             candidates.push(dir.to_path_buf());
         }
         candidates.push(PathBuf::from(STAGING));
+        // The A/B lever for vendor-side faults: point the handshake at another staged runtime
+        // (e.g. the 3.1.0 DLLs beside this one) without rebuilding.
+        if let Ok(other) = std::env::var("XREVEAL_FSR_RUNTIME") {
+            candidates.insert(0, PathBuf::from(other));
+        }
         let dir = candidates.iter().find(|d| d.join(DLL).is_file()).ok_or("The FSR 3 runtime isn't installed.")?;
         // The loader is a thin proxy: it finds its providers by NAME through the standard search
         // (which starts at the exe, not here). Preloading them holds the module table entries, so
@@ -619,6 +624,56 @@ mod tests {
             eprintln!("fsr: AV at {address:#x} = {} + {:#x}", file, address.wrapping_sub(base));
         } else {
             eprintln!("fsr: AV at {address:#x} (module unknown)");
+        }
+        // The fault is `jmp qword ptr [rax+0x28]` — a virtual tail-call through a vtable loaded
+        // from [rcx]. The register window says which object held the bad pointer.
+        let ctx = unsafe { &*(*info).ContextRecord };
+        eprintln!(
+            "fsr: registers rip {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rsp {:#x}",
+            ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8, ctx.R9, ctx.Rsp,
+        );
+        // Access-violation detail: [0] = 0 read / 1 write / 8 DEP-execute, [1] = the accessed
+        // (or, for DEP, the target) address. Distinguishes a bad load from a CFG kill.
+        let info0 = *record.ExceptionInformation.get(0).unwrap_or(&0);
+        let info1 = *record.ExceptionInformation.get(1).unwrap_or(&0);
+        eprintln!("fsr: av kind {info0} accessed {:#x}", info1 as usize);
+        // Runtime bytes at RIP and across the dispatch slot: if they differ from the on-disk
+        // image, the provider patches its own code pages — the file's static bytes then say
+        // nothing about what executed.
+        let rip = ctx.Rip as *const u8;
+        let bytes: [u8; 16] = unsafe { std::ptr::read_unaligned(rip.cast()) };
+        eprintln!("fsr: bytes at rip {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        let base = module.0 as usize;
+        let rax = ctx.Rax as usize;
+        if named.is_ok() && rax >= base && rax < base + 0x263c000 {
+            let slot = unsafe { std::ptr::read_unaligned((rax + 0x28) as *const u64) };
+            let vtable = unsafe { std::ptr::read_unaligned(rax as *const u64) };
+            eprintln!("fsr: [rax] {vtable:#x}  [rax+0x28] {slot:#x}");
+        }
+        // The handler runs on the faulting thread: frames past the exception dispatcher are the
+        // provider's own call chain — the artifact for the upstream conversation.
+        let mut frames = [std::ptr::null_mut::<c_void>(); 24];
+        let got = unsafe { RtlCaptureStackBackTrace(2, &mut frames, None) };
+        for (i, frame) in frames.iter().enumerate().take(got as usize) {
+            let frame = *frame as usize;
+            let mut module: HMODULE = HMODULE(std::ptr::null_mut());
+            let named = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                    PCWSTR(frame as *const u16),
+                    &mut module,
+                )
+            };
+            let mut path = [0u16; 512];
+            let file = if named.is_ok() {
+                let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+                let name = String::from_utf16_lossy(&path[..len.min(512)]);
+                name.rsplit(['\\']).next().unwrap_or(&name).to_string()
+            } else {
+                "?".to_string()
+            };
+            let base = module.0 as usize;
+            eprintln!("fsr:   #{i} {:#x} {} + {:#x}", frame, file, frame.wrapping_sub(base));
         }
         EXCEPTION_CONTINUE_SEARCH
     }
