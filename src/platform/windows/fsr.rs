@@ -14,9 +14,10 @@ use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
 use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
-use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS};
+use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::core::{PCSTR, PCWSTR};
 use windows_core::Interface;
 
@@ -123,8 +124,12 @@ impl Api {
 }
 
 fn d3d12_device() -> Result<ID3D12Device, windows::core::Error> {
+    let level = match std::env::var("XREVEAL_FSR_FL").as_deref() {
+        Ok("120") => D3D_FEATURE_LEVEL_12_0,
+        _ => D3D_FEATURE_LEVEL_11_0,
+    };
     let mut device: Option<ID3D12Device> = None;
-    unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }?;
+    unsafe { D3D12CreateDevice(None, level, &mut device) }?;
     device.ok_or_else(|| windows::core::Error::from_hresult(windows::core::HRESULT(1)))
 }
 
@@ -397,40 +402,46 @@ impl Fsr {
         };
         eprintln!("fsr: pinned provider {name} (id {version_id:#x})");
 
-        // The global debug hook works before any context exists (a null-context configure
-        // operates on global state): the provider's failures then print through on_message.
-        let debug = FfxConfigureDescGlobalDebug {
-            header: FfxApiHeader { kind: CONFIGURE_DESC_TYPE_GLOBALDEBUG, next: std::ptr::null_mut() },
-            effect_id: 0,
-            message: Some(on_message),
-            debug_level: 0xfffffffu32,
-        };
-        unsafe { (api.configure)(std::ptr::null_mut(), &debug as *const _ as *const FfxApiHeader) };
-
-        // The create chain: effect desc → provider override → D3D12 backend. **No version
-        // descriptor**: the shipped provider is 3.1.6 and dereferences the 4.0.1-era version
-        // descriptor (type 0x0e) it doesn't know — an access violation, bisected live. The 4.0.1
-        // features (PrepareV2 among them) are documented for a 4.x provider; this provider
-        // speaks the prepare+dispatch pair of its own era.
+        // The create chain, in the SDK sample's exact order: effect desc → backend → version →
+        // override — and zero-initialized like the C++ helpers build them (padding included: the
+        // runtime copies whole descriptors).
         let max = FfxApiDimensions2D { width, height };
-        let mut backend = FfxCreateBackendDx12Desc {
-            header: FfxApiHeader { kind: CREATE_BACKEND_DX12, next: std::ptr::null_mut() },
-            device: device_raw,
+        let mut chain_zeroed = |zero: &mut [u8]| zero.fill(0);
+        let mut override_version = unsafe {
+            let mut d: FfxOverrideVersion = std::mem::zeroed();
+            chain_zeroed(std::slice::from_raw_parts_mut(&mut d as *mut _ as *mut u8, std::mem::size_of_val(&d)));
+            d
         };
-        let mut override_version = FfxOverrideVersion {
-            header: FfxApiHeader { kind: DESC_TYPE_OVERRIDE_VERSION, next: &mut backend as *mut _ as *mut FfxApiHeader },
-            version_id,
+        override_version.header.kind = DESC_TYPE_OVERRIDE_VERSION;
+        override_version.version_id = version_id;
+        let mut version = unsafe {
+            let mut d: FfxCreateContextDescFrameGenerationVersion = std::mem::zeroed();
+            chain_zeroed(std::slice::from_raw_parts_mut(&mut d as *mut _ as *mut u8, std::mem::size_of_val(&d)));
+            d
         };
-        // DEBUG_CHECKING makes the runtime validate its inputs and report (through the message
-        // hook) instead of faulting — the designed diagnostic for a chain it dislikes.
-        let mut create = FfxCreateContextDescFrameGeneration {
-            header: FfxApiHeader { kind: CREATE_CONTEXT_DESC_FRAMEGENERATION, next: &mut override_version as *mut _ as *mut FfxApiHeader },
-            flags: 1 << 6,
-            display_size: max,
-            max_render_size: max,
-            back_buffer_format: FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM,
+        version.header.kind = CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATION_VERSION;
+        version.header.next = &mut override_version as *mut _ as *mut FfxApiHeader;
+        version.version = FG_VERSION;
+        let mut backend = unsafe {
+            let mut d: FfxCreateBackendDx12Desc = std::mem::zeroed();
+            chain_zeroed(std::slice::from_raw_parts_mut(&mut d as *mut _ as *mut u8, std::mem::size_of_val(&d)));
+            d
         };
-        eprintln!("fsr: creating context (provider {name}, no version desc)");
+        backend.header.kind = CREATE_BACKEND_DX12;
+        backend.header.next = &mut version as *mut _ as *mut FfxApiHeader;
+        backend.device = device_raw;
+        let mut create = unsafe {
+            let mut d: FfxCreateContextDescFrameGeneration = std::mem::zeroed();
+            chain_zeroed(std::slice::from_raw_parts_mut(&mut d as *mut _ as *mut u8, std::mem::size_of_val(&d)));
+            d
+        };
+        create.header.kind = CREATE_CONTEXT_DESC_FRAMEGENERATION;
+        create.header.next = &mut backend as *mut _ as *mut FfxApiHeader;
+        create.flags = 0;
+        create.display_size = max;
+        create.max_render_size = max;
+        create.back_buffer_format = FFX_API_SURFACE_FORMAT_R8G8B8A8_UNORM;
+        eprintln!("fsr: creating context (provider {name}, sample order, zeroed)");
 
         let mut context: *mut c_void = std::ptr::null_mut();
         let code = unsafe { (api.create_context)(&mut context, &mut create as *mut _ as *mut FfxApiHeader, std::ptr::null()) };
@@ -438,6 +449,15 @@ impl Fsr {
             eprintln!("fsr: create returned {code}");
             return Err("FSR 3's frame generation context failed to start.");
         }
+
+        // The context's debug hook: the runtime's complaints land in the log instead of nowhere.
+        let debug = FfxConfigureDescGlobalDebug {
+            header: FfxApiHeader { kind: CONFIGURE_DESC_TYPE_GLOBALDEBUG, next: std::ptr::null_mut() },
+            effect_id: CREATE_CONTEXT_DESC_FRAMEGENERATION,
+            message: Some(on_message),
+            debug_level: 0xfffffffu32,
+        };
+        unsafe { (api.configure)(context, &debug as *const _ as *const FfxApiHeader) };
 
         let configure = FfxConfigureDescFrameGeneration {
             header: FfxApiHeader { kind: CONFIGURE_DESC_TYPE_FRAMEGENERATION, next: std::ptr::null_mut() },
@@ -570,7 +590,36 @@ mod tests {
     #[test]
     #[ignore]
     fn the_runtime_accepts_the_direct_model() {
+        unsafe { AddVectoredExceptionHandler(1, Some(fault_logger)) };
         let mut fsr = Fsr::new(1920, 1080).expect("FSR 3 context with a null swapchain and the notify-off flag");
         let _ = &mut fsr;
+    }
+
+    /// Names the faulting module and offset before the process dies: the AV's address mapped
+    /// through the loaded-module list.
+    unsafe extern "system" fn fault_logger(info: *mut EXCEPTION_POINTERS) -> i32 {
+        let record = unsafe { &*(*info).ExceptionRecord };
+        if record.ExceptionCode.0 != 0xc0000005u32 as i32 {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        let address = record.ExceptionAddress as usize;
+        let mut module: HMODULE = HMODULE(std::ptr::null_mut());
+        let named = unsafe {
+            GetModuleHandleExW(
+                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                PCWSTR(address as *const u16),
+                &mut module,
+            )
+        };
+        let mut path = [0u16; 512];
+        if named.is_ok() {
+            let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
+            let file = String::from_utf16_lossy(&path[..len.min(512)]);
+            let base = module.0 as usize;
+            eprintln!("fsr: AV at {address:#x} = {} + {:#x}", file, address.wrapping_sub(base));
+        } else {
+            eprintln!("fsr: AV at {address:#x} (module unknown)");
+        }
+        EXCEPTION_CONTINUE_SEARCH
     }
 }
