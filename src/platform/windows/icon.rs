@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicIsize, Ordering};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconFromResourceEx, DestroyIcon, GetSystemMetrics, SendMessageW, HICON, ICON_BIG,
-    ICON_SMALL, LR_DEFAULTSIZE, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON, WM_SETICON,
+    CreateIconFromResourceEx, DestroyIcon, GetSystemMetrics, SendMessageW, SetClassLongPtrW, HICON, ICON_BIG,
+    ICON_SMALL, LR_DEFAULTSIZE, GCLP_HICON, GCLP_HICONSM, SM_CXICON, SM_CXSMICON, SM_CYICON, SM_CYSMICON,
+    WM_SETICON,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
 
@@ -71,7 +72,10 @@ fn icon(ico: &'static [u8], cx: i32, cy: i32) -> Option<HICON> {
 static SHOWN: [AtomicIsize; 2] = [AtomicIsize::new(0), AtomicIsize::new(0)];
 
 /// Shows `accent`'s icon on `window`: big for Alt-Tab, small for the title bar and the
-/// taskbar button. Call on the main thread.
+/// taskbar button. The **class** icons are set too — the taskbar's grouping button uses the
+/// window class's icon (registered with the exe's violet), and WM_SETICON alone doesn't reach
+/// it; spotted live on the reference PC (amber run, violet taskbar button). Call on the main
+/// thread.
 pub fn apply(window: HWND, accent: Accent) {
     let ico = ico(accent);
     let (cx, cy) = unsafe { (GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON)) };
@@ -85,6 +89,11 @@ pub fn apply(window: HWND, accent: Accent) {
         if let Some(icon) = small {
             SendMessageW(window, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(icon.0 as isize)));
         }
+        // The class swap returns the previous class icon; destroying the one we installed last
+        // time is right, and destroying the exe's original (a shared resource icon) is a no-op.
+        let old_big = SetClassLongPtrW(window, GCLP_HICON, big.map_or(0, |i| i.0 as isize));
+        let old_small = SetClassLongPtrW(window, GCLP_HICONSM, small.map_or(0, |i| i.0 as isize));
+        let _ = (old_big, old_small);
     }
     for (slot, icon) in SHOWN.iter().zip([big, small]) {
         let old = slot.swap(icon.map_or(0, |i| i.0 as isize), Ordering::Relaxed);
