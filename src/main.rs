@@ -33,6 +33,19 @@ fn main() {
     if std::env::var_os("XREVEAL_FSR_SELF_PROBE").is_some() {
         std::process::exit(crate::platform::windows::fsr::self_probe_exit_code());
     }
+    // The taskbar's grouping button keeps showing the exe's embedded icon even after
+    // WM_SETICON and the class swap (spotted live, #305): Windows builds that button from a
+    // cached identity. Setting our own AppUserModelID — before GPUI can, and carried by no
+    // installed shortcut — makes the shell build the button fresh from the window's live
+    // icons, so the taskbar follows the Accent. The pinned shortcut stays violet and keeps
+    // its own button while xReveal runs (the #304 contract).
+    #[cfg(target_os = "windows")]
+    {
+        let id = windows::core::HSTRING::from("xReveal.icon");
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(id.as_ptr()));
+        }
+    }
     // The log and the panic hook first, so everything after is covered (docs/spec/v1.md §2.11).
     crash::init();
     let folder = crash::folder();
