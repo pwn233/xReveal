@@ -36,17 +36,30 @@ const STAGING: &str = r"C:\Users\astiw\fg-side-by-side\vendor\fsr3\runtime";
 
 /// Whether FSR 3 can run on this machine, cached for the process (§4's hiding rule: `false`
 /// keeps the Engine row to xReveal's alone).
-pub fn available() -> bool {
-    probe().is_ok()
+/// What the probe has said so far, without ever blocking: `Pending` until the handshake child
+/// lands its answer (§2.3 — the drawer renders with xReveal's engine alone until then).
+pub fn probe_state() -> crate::platform::FsrProbe {
+    match PROBED.get() {
+        Some(Ok(())) => crate::platform::FsrProbe::Available,
+        Some(Err(reason)) => crate::platform::FsrProbe::Unavailable(reason),
+        None => crate::platform::FsrProbe::Pending,
+    }
 }
 
-/// Why FSR 3 isn't available — the drawer's greyed Engine row says why (§2.3).
-pub fn unavailable_reason() -> Option<&'static str> {
-    probe().err()
+/// Starts the probe on a background thread if it hasn't started. Idempotent; the thread's
+/// whole job is to fill the cache, so `available()`/`probe_state()` never has to spawn.
+pub fn warm() {
+    static KICKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !KICKED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        std::thread::spawn(|| {
+            let _ = probe();
+        });
+    }
 }
+
+static PROBED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
 
 fn probe() -> Result<(), &'static str> {
-    static PROBED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
     *PROBED.get_or_init(|| {
         // Under the unit-test harness a child would be a fork of the test runner, so the
         // honest answer is a cached "unknown": the hardware tests probe for real.

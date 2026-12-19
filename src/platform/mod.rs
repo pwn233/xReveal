@@ -323,22 +323,26 @@ pub fn frame_generation_supported() -> bool {
     true
 }
 
-/// Whether the machine can hold the FSR 3 engine (#303): a throwaway child of this exe
-/// attempts the full vendor handshake — load, device, and a real context create — so a
-/// provider fault or hang reads as unavailable without endangering the real app. Windows
-/// only; cached for the process.
-pub fn fsr_available() -> bool {
-    #[cfg(target_os = "windows")]
-    return windows::fsr::available();
-    #[cfg(not(target_os = "windows"))]
-    false
+/// What the FSR 3 probe has said so far (#307). `Pending` until the handshake child lands its
+/// answer — the drawer renders with xReveal's engine alone and re-renders when it resolves,
+/// rather than blocking the UI thread on a process spawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FsrProbe {
+    Pending,
+    Available,
+    Unavailable(&'static str),
 }
 
-/// Why the FSR 3 engine is unavailable, for the Engine row's greyed state (§2.3). `None` while
-/// it's available or still being probed.
-pub fn fsr_unavailable_reason() -> Option<&'static str> {
+pub fn fsr_probe() -> FsrProbe {
     #[cfg(target_os = "windows")]
-    return windows::fsr::unavailable_reason();
+    return windows::fsr::probe_state();
     #[cfg(not(target_os = "windows"))]
-    None
+    FsrProbe::Unavailable("FSR 3 is Windows-only.")
+}
+
+/// Starts the probe if it hasn't started: a background thread, off the UI. Idempotent and
+/// cheap to call again; the first heartbeat with a live source kicks it (#307).
+pub fn fsr_probe_start() {
+    #[cfg(target_os = "windows")]
+    windows::fsr::warm();
 }

@@ -204,6 +204,9 @@ pub struct XReveal {
     stay_awake: Option<crate::platform::StayAwake>,
     /// What Frame generation was doing at the last look (#265): its hint line follows it.
     frame_generation: crate::video::framegen::State,
+    /// What the vendor-engine probe said at the last look (#307): the drawer re-renders once it
+    /// lands, off the UI thread.
+    fsr_probe: crate::platform::FsrProbe,
     /// Times the window was drawn since the last check, to notice when the UI goes still (#225).
     renders: u32,
     /// The wanted card was unplugged: open it again as soon as it is back.
@@ -325,6 +328,7 @@ impl XReveal {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             stay_awake: None,
             frame_generation: Default::default(),
+            fsr_probe: crate::platform::FsrProbe::Pending,
             unplugged: false,
             next_retry: None,
             taken_over: None,
@@ -806,9 +810,11 @@ impl XReveal {
 
     /// The engine that actually runs: the remembered one, unless this machine can't hold it.
     /// Only FSR 3 has an integration so far; DLSS and MetalFX run xReveal's until theirs land.
+    /// Never blocks: while the probe is pending, xReveal's runs, and the heartbeat re-applies
+    /// once the vendor answer lands (#307).
     fn engine_in_use(&self) -> crate::setup::Engine {
         match self.store.setup.frame_generation_engine {
-            crate::setup::Engine::Fsr if crate::platform::fsr_available() => crate::setup::Engine::Fsr,
+            crate::setup::Engine::Fsr if crate::platform::fsr_probe() == crate::platform::FsrProbe::Available => crate::setup::Engine::Fsr,
             _ => crate::setup::Engine::Ours,
         }
     }
@@ -825,17 +831,30 @@ impl XReveal {
 
     /// Twice a second: Frame generation's sound delay follows its lock (it changes only when the
     /// cadence locks again), and its hint line follows what it's doing while the drawer shows.
+    /// The first tick with a live source starts the vendor-engine probe (background thread,
+    /// #307); the drawer re-renders once its answer lands.
     fn follow_frame_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if let Some(video) = &self.video {
             video.follow_screen();
+        }
+        if self.video.as_ref().and_then(|v| v.current()).is_some() {
+            crate::platform::fsr_probe_start();
+        }
+        let probe = crate::platform::fsr_probe();
+        let probe_landed = probe != crate::platform::FsrProbe::Pending && self.fsr_probe == crate::platform::FsrProbe::Pending;
+        self.fsr_probe = probe;
+        if probe_landed {
+            // A remembered vendor engine picks up here if the probe came back good; if not,
+            // this re-applies xReveal's (the fallback) with the reason now known.
+            self.apply_frame_generation();
         }
         let state = self.frame_generation_state();
         let buffering = self.store.setup.delay.buffering_frames.min(2) as f64 * self.capture_interval();
         self.sound.set_frame_generation_ms(state.sound_delay_ms(buffering), &self.store.setup);
         let changed = crate::video::framegen::hint_line(state) != crate::video::framegen::hint_line(self.frame_generation);
         self.frame_generation = state;
-        if changed && self.drawer_open {
+        if (changed || probe_landed) && self.drawer_open {
             self.refresh_drawer(window, cx);
         }
     }
@@ -1042,14 +1061,16 @@ impl XReveal {
             frame_generation: setup.frame_generation,
             frame_generation_target: setup.frame_generation_target,
             frame_generation_engine: setup.frame_generation_engine,
-            engine_offered: {
-                let mut offered = vec![crate::setup::Engine::Ours];
-                if crate::platform::fsr_available() {
-                    offered.push(crate::setup::Engine::Fsr);
-                }
-                offered
+            // Pending renders xReveal's alone — the probe never blocks the UI thread; the
+            // drawer re-renders when its answer lands (#307).
+            engine_offered: match self.fsr_probe {
+                crate::platform::FsrProbe::Available => vec![crate::setup::Engine::Ours, crate::setup::Engine::Fsr],
+                crate::platform::FsrProbe::Pending | crate::platform::FsrProbe::Unavailable(_) => vec![crate::setup::Engine::Ours],
             },
-            fsr_unavailable: crate::platform::fsr_unavailable_reason(),
+            fsr_unavailable: match self.fsr_probe {
+                crate::platform::FsrProbe::Unavailable(reason) => Some(reason),
+                _ => None,
+            },
             frame_generation_quality: setup.frame_generation_quality,
             fine_motion: self.fine_motion(),
             frame_generation_refresh: self.frame_generation_refresh(),
