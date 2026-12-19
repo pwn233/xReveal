@@ -13,9 +13,9 @@
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
-use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device};
 use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS};
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::core::{PCSTR, PCWSTR};
@@ -224,6 +224,36 @@ const FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY: u32 = 1 << 3;
 struct FfxCreateBackendDx12Desc {
     header: FfxApiHeader,
     device: *mut c_void,
+}
+
+// --- The swapchain provider's create descs (api/dx12/ffx_api_framegeneration_dx12.h). Probe
+// --- only: provider-owned presentation is ADR 0004-rejected for shipping, but this provider
+// --- is the path AMD's sample exercises, so whether it runs here is a live question.
+#[allow(dead_code)]
+const CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND: u64 = 0x00030006u64;
+#[allow(dead_code)]
+const CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION: u64 = 0x0003000bu64;
+
+/// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`: the provider creates (and owns)
+/// the swapchain for `hwnd` and hands back the wrapped interface.
+#[repr(C)]
+#[allow(dead_code)]
+struct FfxCreateContextDescFrameGenerationSwapChainForHwnd {
+    header: FfxApiHeader,
+    swapchain: *mut *mut c_void,
+    hwnd: HWND,
+    desc: *mut windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1,
+    fullscreen_desc: *mut c_void,
+    factory: *mut c_void,
+    game_queue: *mut c_void,
+}
+
+/// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`.
+#[repr(C)]
+#[allow(dead_code)]
+struct FfxCreateContextDescFrameGenerationSwapChainVersion {
+    header: FfxApiHeader,
+    version: u32,
 }
 
 /// `ffxCreateContextDescFrameGeneration`.
@@ -588,6 +618,18 @@ fn empty_resource() -> FfxApiResource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::core::w;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory1, IDXGIFactory, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,
+        DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    };
+    use windows::Win32::Graphics::Dxgi::Common::{
+        DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, RegisterClassExW, CW_USEDEFAULT, WNDCLASSEXW, WINDOW_EX_STYLE,
+        WS_OVERLAPPEDWINDOW,
+    };
 
     /// The provider accepts the direct model on this machine: context + configuration with no
     /// swapchain named and `NO_SWAPCHAIN_CONTEXT_NOTIFY` set. Runs against the real GPU and the
@@ -600,8 +642,136 @@ mod tests {
         let _ = &mut fsr;
     }
 
+    /// The swapchain provider — the path AMD's own sample exercises, and the one the direct
+    /// provider's defect doesn't touch. Its create makes the provider build its own swapchain
+    /// for a window we hand it (never shown), on a throwaway D3D12 queue. Question answered
+    /// here: does the vendor's swapchain route run on this machine at all?
+    /// `cargo test the_swapchain_provider -- --ignored --no-capture -- --test-threads=1` —
+    /// alone, and after the direct probe: the loader's provider slots are global state, and two
+    /// context creates racing in one process is not a measurement.
+    #[test]
+    #[ignore]
+    fn the_swapchain_provider_creates_on_this_machine() {
+        unsafe { AddVectoredExceptionHandler(1, Some(fault_logger)) };
+        let api = Api::load().expect("the FSR 3 runtime loads");
+        let device = d3d12_device().expect("a D3D12 device");
+        let device_raw = device.as_raw() as *mut c_void;
+        let queue: ID3D12CommandQueue = unsafe {
+            // Type defaults to DIRECT (0): game frames render here, the provider interpolates.
+            device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
+        }
+        .expect("a direct command queue");
+
+        // The swapchain effect's provider slot is separate from the direct effect's: query what
+        // this device is offered (same two-step shape), pin what comes back.
+        let versions = |count: &mut u64, ids: *mut u64, names: *mut *const u8| {
+            let mut query = FfxQueryDescGetVersions {
+                header: FfxApiHeader { kind: QUERY_DESC_TYPE_GET_VERSIONS, next: std::ptr::null_mut() },
+                create_desc_type: CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND,
+                device: device_raw,
+                output_count: count,
+                version_ids: ids,
+                version_names: names,
+            };
+            unsafe { (api.query)(std::ptr::null_mut(), &mut query as *mut _ as *mut FfxApiHeader) }
+        };
+        let mut count: u64 = 0;
+        assert_eq!(versions(&mut count, std::ptr::null_mut(), std::ptr::null_mut()), 0, "the swapchain provider query");
+        let mut ids = [0u64; 8];
+        let mut names: [*const u8; 8] = [std::ptr::null(); 8];
+        let mut capacity = count.min(8);
+        assert_eq!(versions(&mut capacity, ids.as_mut_ptr(), names.as_mut_ptr()), 0, "the swapchain provider query");
+        for i in 0..capacity as usize {
+            let name = unsafe { std::ffi::CStr::from_ptr(names[i] as *const i8) }.to_string_lossy().into_owned();
+            eprintln!("fsr: swapchain provider {i}: {} ({name})", ids[i]);
+        }
+        let version_id = ids[0];
+        assert_ne!(version_id, 0, "a swapchain provider is offered on this device");
+
+        let hwnd = unsafe { probe_window() };
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 320,
+            Height: 240,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: 0,
+            ..Default::default()
+        };
+        let factory: IDXGIFactory = unsafe { CreateDXGIFactory1() }.expect("a DXGI factory");
+
+        let mut version = unsafe { std::mem::zeroed::<FfxCreateContextDescFrameGenerationSwapChainVersion>() };
+        version.header.kind = CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION;
+        version.version = 0x00C01007; // FFX_FRAMEGENERATION_SWAPCHAIN_DX12_VERSION: (3<<22)|(1<<12)|7
+        let mut override_version = unsafe { std::mem::zeroed::<FfxOverrideVersion>() };
+        override_version.header.kind = DESC_TYPE_OVERRIDE_VERSION;
+        override_version.version_id = version_id;
+        let mut wrapped: *mut c_void = std::ptr::null_mut();
+        let mut create = unsafe { std::mem::zeroed::<FfxCreateContextDescFrameGenerationSwapChainForHwnd>() };
+        create.header.kind = CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND;
+        create.header.next = &mut version as *mut _ as *mut FfxApiHeader;
+        version.header.next = &mut override_version as *mut _ as *mut FfxApiHeader;
+        create.swapchain = &mut wrapped;
+        create.hwnd = hwnd;
+        create.desc = &desc as *const _ as *mut windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1;
+        create.fullscreen_desc = std::ptr::null_mut();
+        create.factory = &factory as *const _ as *mut c_void;
+        create.game_queue = &queue as *const _ as *mut c_void;
+
+        eprintln!("fsr: creating the swapchain context (provider-owned swapchain for our hidden window)");
+        let mut context: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { (api.create_context)(&mut context, &mut create as *mut _ as *mut FfxApiHeader, std::ptr::null()) };
+        eprintln!("fsr: swapchain create returned {code:#x}, context {:p}", context);
+        assert_eq!(code, 0, "the swapchain provider's context creates");
+        assert!(!wrapped.is_null(), "the wrapped swapchain comes back");
+        unsafe { (api.destroy_context)(&mut context, std::ptr::null()) };
+        eprintln!("fsr: swapchain context destroyed cleanly");
+    }
+
+    /// The probe window's proc: everything to the default handler (windows-rs's
+    /// `DefWindowProcW` is a Rust fn; the class registration wants an `extern "system"` one).
+    unsafe extern "system" fn probe_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// A never-shown window for the swapchain probe (the provider needs an HWND to build its
+    /// swapchain against).
+    unsafe fn probe_window() -> HWND {
+        let class = w!("xreveal_fsr_probe");
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(probe_wndproc),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        unsafe { RegisterClassExW(&wc) };
+        unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                class,
+                w!("xreveal fsr probe"),
+                WS_OVERLAPPEDWINDOW,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                320,
+                240,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+
     /// Names the faulting module and offset before the process dies: the AV's address mapped
-    /// through the loaded-module list.
+    /// through the loaded-module list, with registers, AV kind, the stack walk, and the runtime
+    /// bytes. Ordered so the fragile reads come last — a null rip once nested the logger into
+    /// its own access violation.
     unsafe extern "system" fn fault_logger(info: *mut EXCEPTION_POINTERS) -> i32 {
         let record = unsafe { &*(*info).ExceptionRecord };
         if record.ExceptionCode.0 != 0xc0000005u32 as i32 {
@@ -616,40 +786,25 @@ mod tests {
                 &mut module,
             )
         };
+        let fault_base = module.0 as usize;
         let mut path = [0u16; 512];
         if named.is_ok() {
             let len = unsafe { GetModuleFileNameW(Some(module), &mut path) } as usize;
             let file = String::from_utf16_lossy(&path[..len.min(512)]);
-            let base = module.0 as usize;
-            eprintln!("fsr: AV at {address:#x} = {} + {:#x}", file, address.wrapping_sub(base));
+            eprintln!("fsr: AV at {address:#x} = {} + {:#x}", file, address.wrapping_sub(fault_base));
         } else {
             eprintln!("fsr: AV at {address:#x} (module unknown)");
         }
-        // The fault is `jmp qword ptr [rax+0x28]` — a virtual tail-call through a vtable loaded
-        // from [rcx]. The register window says which object held the bad pointer.
         let ctx = unsafe { &*(*info).ContextRecord };
         eprintln!(
             "fsr: registers rip {:#x} rax {:#x} rcx {:#x} rdx {:#x} r8 {:#x} r9 {:#x} rsp {:#x}",
             ctx.Rip, ctx.Rax, ctx.Rcx, ctx.Rdx, ctx.R8, ctx.R9, ctx.Rsp,
         );
         // Access-violation detail: [0] = 0 read / 1 write / 8 DEP-execute, [1] = the accessed
-        // (or, for DEP, the target) address. Distinguishes a bad load from a CFG kill.
+        // (or, for DEP, the target) address. Distinguishes a bad load from a null call.
         let info0 = *record.ExceptionInformation.get(0).unwrap_or(&0);
         let info1 = *record.ExceptionInformation.get(1).unwrap_or(&0);
         eprintln!("fsr: av kind {info0} accessed {:#x}", info1 as usize);
-        // Runtime bytes at RIP and across the dispatch slot: if they differ from the on-disk
-        // image, the provider patches its own code pages — the file's static bytes then say
-        // nothing about what executed.
-        let rip = ctx.Rip as *const u8;
-        let bytes: [u8; 16] = unsafe { std::ptr::read_unaligned(rip.cast()) };
-        eprintln!("fsr: bytes at rip {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
-        let base = module.0 as usize;
-        let rax = ctx.Rax as usize;
-        if named.is_ok() && rax >= base && rax < base + 0x263c000 {
-            let slot = unsafe { std::ptr::read_unaligned((rax + 0x28) as *const u64) };
-            let vtable = unsafe { std::ptr::read_unaligned(rax as *const u64) };
-            eprintln!("fsr: [rax] {vtable:#x}  [rax+0x28] {slot:#x}");
-        }
         // The handler runs on the faulting thread: frames past the exception dispatcher are the
         // provider's own call chain — the artifact for the upstream conversation.
         let mut frames = [std::ptr::null_mut::<c_void>(); 24];
@@ -674,6 +829,48 @@ mod tests {
             };
             let base = module.0 as usize;
             eprintln!("fsr:   #{i} {:#x} {} + {:#x}", frame, file, frame.wrapping_sub(base));
+        }
+        // Runtime bytes at RIP and across the dispatch slot: if they differ from the on-disk
+        // image, the provider patches its own code pages — the file's static bytes then say
+        // nothing about what executed. Only when the addresses are mapped and sane.
+        let rip = ctx.Rip as usize;
+        if rip > 0x10000 {
+            let bytes: [u8; 16] = unsafe { std::ptr::read_unaligned(rip as *const [u8; 16]) };
+            eprintln!("fsr: bytes at rip {}", bytes.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        } else {
+            eprintln!("fsr: rip is null — a null function pointer was called");
+            // The `call` pushed its return address before the target died: [rsp] names the
+            // caller inside the provider. rdx held a module-adjacent code pointer both runs.
+            let resolve = |what: &str, addr: usize| {
+                let mut m: HMODULE = HMODULE(std::ptr::null_mut());
+                let ok = unsafe {
+                    GetModuleHandleExW(
+                        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                        PCWSTR(addr as *const u16),
+                        &mut m,
+                    )
+                };
+                let mut p = [0u16; 512];
+                if ok.is_ok() {
+                    let len = unsafe { GetModuleFileNameW(Some(m), &mut p) } as usize;
+                    let name = String::from_utf16_lossy(&p[..len.min(512)]);
+                    let base = m.0 as usize;
+                    eprintln!("fsr:   {what} {addr:#x} = {} + {:#x}", name.rsplit(['\\']).next().unwrap_or(&name), addr.wrapping_sub(base));
+                } else {
+                    eprintln!("fsr:   {what} {addr:#x} (module unknown)");
+                }
+            };
+            for off in [0usize, 8, 16, 24] {
+                let ret = unsafe { std::ptr::read_unaligned((ctx.Rsp as usize + off) as *const usize) };
+                resolve(&format!("rsp+{off}"), ret);
+            }
+            resolve("rdx", ctx.Rdx as usize);
+        }
+        let rax = ctx.Rax as usize;
+        if named.is_ok() && rax >= fault_base && rax < fault_base + 0x263c000 {
+            let slot = unsafe { std::ptr::read_unaligned((rax + 0x28) as *const u64) };
+            let vtable = unsafe { std::ptr::read_unaligned(rax as *const u64) };
+            eprintln!("fsr: [rax] {vtable:#x}  [rax+0x28] {slot:#x}");
         }
         EXCEPTION_CONTINUE_SEARCH
     }
