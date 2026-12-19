@@ -1042,6 +1042,14 @@ impl XReveal {
             frame_generation: setup.frame_generation,
             frame_generation_target: setup.frame_generation_target,
             frame_generation_engine: setup.frame_generation_engine,
+            engine_offered: {
+                let mut offered = vec![crate::setup::Engine::Ours];
+                if crate::platform::fsr_available() {
+                    offered.push(crate::setup::Engine::Fsr);
+                }
+                offered
+            },
+            fsr_unavailable: crate::platform::fsr_unavailable_reason(),
             frame_generation_quality: setup.frame_generation_quality,
             fine_motion: self.fine_motion(),
             frame_generation_refresh: self.frame_generation_refresh(),
@@ -1954,6 +1962,10 @@ impl XReveal {
             }
             DrawerEvent::FrameGenerationQuality(quality) => {
                 self.store.update(|s| s.frame_generation_quality = quality);
+                self.apply_frame_generation();
+            }
+            DrawerEvent::FrameGenerationEngine(engine) => {
+                self.store.update(|s| s.frame_generation_engine = engine);
                 self.apply_frame_generation();
             }
             DrawerEvent::FrameGenerationTarget(target) => {

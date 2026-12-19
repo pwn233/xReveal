@@ -323,11 +323,22 @@ pub fn frame_generation_supported() -> bool {
     true
 }
 
-/// Whether the machine can hold the FSR 3 engine (#303): the vendor runtime beside the exe
-/// resolves and a D3D12 device opens. Windows only; cached for the process.
+/// Whether the machine can hold the FSR 3 engine (#303): a throwaway child of this exe
+/// attempts the full vendor handshake — load, device, and a real context create — so a
+/// provider fault or hang reads as unavailable without endangering the real app. Windows
+/// only; cached for the process.
 pub fn fsr_available() -> bool {
     #[cfg(target_os = "windows")]
     return windows::fsr::available();
     #[cfg(not(target_os = "windows"))]
     false
+}
+
+/// Why the FSR 3 engine is unavailable, for the Engine row's greyed state (§2.3). `None` while
+/// it's available or still being probed.
+pub fn fsr_unavailable_reason() -> Option<&'static str> {
+    #[cfg(target_os = "windows")]
+    return windows::fsr::unavailable_reason();
+    #[cfg(not(target_os = "windows"))]
+    None
 }

@@ -26,6 +26,13 @@ use gpui_kit::*;
 use crate::app::XReveal;
 
 fn main() {
+    // The vendor-runtime probe child (fsr.rs's subprocess probe): attempt the FSR 3 handshake
+    // in isolation and report by exit code. A provider fault must never take the real app down,
+    // so this runs before anything else — no log, no crash folder, no window.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("XREVEAL_FSR_SELF_PROBE").is_some() {
+        std::process::exit(crate::platform::windows::fsr::self_probe_exit_code());
+    }
     // The log and the panic hook first, so everything after is covered (docs/spec/v1.md §2.11).
     crash::init();
     let folder = crash::folder();

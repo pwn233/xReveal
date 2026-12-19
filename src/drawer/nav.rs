@@ -241,9 +241,25 @@ impl SettingsDrawer {
                 // Not before macOS 14, which Frame generation's display link needs (#265).
                 if self.model.frame_generation_available {
                     rows.push(row("Frame generation", s, Nav::Choice { len: 2, at: (!self.model.frame_generation) as usize, pick: |this, i, _, cx| this.set_frame_generation(i == 0, cx) }));
-                    // The Quality and the Target are part of the Frame generation setting, in the
-                    // same section (#303).
+                    // The Engine, the Quality, and the Target are part of the Frame generation
+                    // setting, in the same section (#303).
                     if self.model.frame_generation {
+                        // The Engine row only exists where a vendor engine runs here (§2.3's hiding
+                        // rule); the saved one this machine can't run falls back, greyed with why.
+                        if self.model.engine_offered.len() > 1 {
+                            let effective = self
+                                .model
+                                .engine_offered
+                                .iter()
+                                .find(|e| **e == self.model.frame_generation_engine)
+                                .copied()
+                                .unwrap_or(crate::setup::Engine::Ours);
+                            rows.push(row("Engine", s, Nav::Choice { len: self.model.engine_offered.len(), at: self.model.engine_offered.iter().position(|e| *e == effective).unwrap_or(0), pick: |this, i, _, cx| {
+                                if let Some(e) = this.model.engine_offered.get(i) {
+                                    this.set_frame_generation_engine(*e, cx);
+                                }
+                            } }));
+                        }
                         let fine_hidden = self.model.fine_motion == Some(false);
                         let offered: Vec<crate::setup::Quality> = crate::setup::Quality::OFFERED.iter().copied().filter(|q| !fine_hidden || *q != crate::setup::Quality::Fine).collect();
                         let effective = if fine_hidden && self.model.frame_generation_quality == crate::setup::Quality::Fine { crate::setup::Quality::Flow } else { self.model.frame_generation_quality };

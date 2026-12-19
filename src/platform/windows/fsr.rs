@@ -13,11 +13,10 @@
 use std::ffi::{c_void, CString};
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_12_0};
-use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue, ID3D12Device};
-use windows::Win32::System::Diagnostics::Debug::{AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS};
-use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetProcAddress, LoadLibraryExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, GetModuleHandleExW, LOAD_WITH_ALTERED_SEARCH_PATH};
+use windows::Win32::Graphics::Direct3D12::{D3D12CreateDevice, ID3D12Device};
+use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH};
 use windows::core::{PCSTR, PCWSTR};
 use windows_core::Interface;
 
@@ -41,9 +40,7 @@ pub fn available() -> bool {
     probe().is_ok()
 }
 
-/// Why FSR 3 isn't available — the drawer's greyed rows say why (§2.3). Used once the Engine
-/// row exists (#307's next step).
-#[allow(dead_code)]
+/// Why FSR 3 isn't available — the drawer's greyed Engine row says why (§2.3).
 pub fn unavailable_reason() -> Option<&'static str> {
     probe().err()
 }
@@ -51,11 +48,73 @@ pub fn unavailable_reason() -> Option<&'static str> {
 fn probe() -> Result<(), &'static str> {
     static PROBED: std::sync::OnceLock<Result<(), &'static str>> = std::sync::OnceLock::new();
     *PROBED.get_or_init(|| {
-        let api = Api::load()?;
-        drop(api);
-        // A D3D12 device of our own: FSR 3 runs on one while the pipeline stays D3D11 (ADR 0004).
-        d3d12_device().map(|_| ()).map_err(|_| "This machine can't run FSR 3's D3D12 runtime.")
+        // Under the unit-test harness a child would be a fork of the test runner, so the
+        // honest answer is a cached "unknown": the hardware tests probe for real.
+        #[cfg(test)]
+        {
+            return Err("FSR 3's availability isn't probed under the test harness.");
+        }
+        #[cfg(not(test))]
+        subprocess_probe()
     })
+}
+
+/// Whether the vendor runtime actually RUNS here is only knowable by attempting the full
+/// handshake — and on machines where the provider faults (see the vendor notes), that attempt
+/// access-violates inside AMD's binary. So the probe runs in a throwaway child of this exe
+/// (`XREVEAL_FSR_SELF_PROBE`, handled first thing in `main`): a crash or a hang both read as
+/// "unavailable", and the real app never dies finding out.
+#[cfg(not(test))]
+fn subprocess_probe() -> Result<(), &'static str> {
+    use std::os::windows::process::CommandExt as _;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let exe = std::env::current_exe().map_err(|_| "FSR 3 couldn't be checked.")?;
+    let mut child = Command::new(exe)
+        .env("XREVEAL_FSR_SELF_PROBE", "1")
+        // A GUI app's child would flash a console otherwise.
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .spawn()
+        .map_err(|_| "FSR 3 couldn't be checked.")?;
+    let started = Instant::now();
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if started.elapsed() > Duration::from_secs(30) => {
+                let _ = child.kill();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(_) => break None,
+        }
+    };
+    match code {
+        Some(0) => Ok(()),
+        Some(3) => Err("The FSR 3 runtime isn't installed."),
+        Some(4) => Err("This machine can't run FSR 3's D3D12 runtime."),
+        _ => Err("FSR 3's frame generation doesn't run on this machine."),
+    }
+}
+
+/// The child side of the probe: attempt everything for real. The exit code encodes the stage
+/// that failed (3 runtime, 4 device, 5 create); a provider fault kills the process with
+/// whatever the crash leaves — the parent reads any non-zero as "doesn't run".
+pub fn self_probe_exit_code() -> i32 {
+    match probe_once() {
+        Ok(()) => 0,
+        Err(reason) if reason == "The FSR 3 runtime isn't installed." => 3,
+        Err(reason) if reason == "This machine can't run FSR 3's D3D12 runtime." => 4,
+        Err(_) => 5,
+    }
+}
+
+/// The full handshake, attempted in earnest: load, device, and a real context create + teardown.
+/// In-process this can crash the provider's way — the caller is the probe child (and the
+/// hardware tests).
+fn probe_once() -> Result<(), &'static str> {
+    drop(Fsr::new(640, 360)?);
+    Ok(())
 }
 
 /// The five v2 entry points, resolved once from the loader DLL.
@@ -229,19 +288,19 @@ struct FfxCreateBackendDx12Desc {
 // --- The swapchain provider's create descs (api/dx12/ffx_api_framegeneration_dx12.h). Probe
 // --- only: provider-owned presentation is ADR 0004-rejected for shipping, but this provider
 // --- is the path AMD's sample exercises, so whether it runs here is a live question.
-#[allow(dead_code)]
+#[cfg(test)]
 const CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND: u64 = 0x00030006u64;
-#[allow(dead_code)]
+#[cfg(test)]
 const CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_VERSION: u64 = 0x0003000bu64;
 
 /// `ffxCreateContextDescFrameGenerationSwapChainForHwndDX12`: the provider creates (and owns)
 /// the swapchain for `hwnd` and hands back the wrapped interface.
+#[cfg(test)]
 #[repr(C)]
-#[allow(dead_code)]
 struct FfxCreateContextDescFrameGenerationSwapChainForHwnd {
     header: FfxApiHeader,
     swapchain: *mut *mut c_void,
-    hwnd: HWND,
+    hwnd: windows::Win32::Foundation::HWND,
     desc: *mut windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1,
     fullscreen_desc: *mut c_void,
     factory: *mut c_void,
@@ -249,8 +308,8 @@ struct FfxCreateContextDescFrameGenerationSwapChainForHwnd {
 }
 
 /// `ffxCreateContextDescFrameGenerationSwapChainVersionDX12`.
+#[cfg(test)]
 #[repr(C)]
-#[allow(dead_code)]
 struct FfxCreateContextDescFrameGenerationSwapChainVersion {
     header: FfxApiHeader,
     version: u32,
@@ -441,7 +500,7 @@ impl Fsr {
         // override — and zero-initialized like the C++ helpers build them (padding included: the
         // runtime copies whole descriptors).
         let max = FfxApiDimensions2D { width, height };
-        let mut chain_zeroed = |zero: &mut [u8]| zero.fill(0);
+        let chain_zeroed = |zero: &mut [u8]| zero.fill(0);
         let mut override_version = unsafe {
             let mut d: FfxOverrideVersion = std::mem::zeroed();
             chain_zeroed(std::slice::from_raw_parts_mut(&mut d as *mut _ as *mut u8, std::mem::size_of_val(&d)));
@@ -618,6 +677,15 @@ fn empty_resource() -> FfxApiResource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_QUEUE_DESC, ID3D12CommandQueue};
+    use windows::Win32::System::Diagnostics::Debug::{
+        AddVectoredExceptionHandler, RtlCaptureStackBackTrace, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
+    };
+    use windows::Win32::System::LibraryLoader::{
+        GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+    };
     use windows::core::w;
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIFactory, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_DISCARD,

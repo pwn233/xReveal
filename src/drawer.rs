@@ -119,6 +119,11 @@ pub struct DrawerModel {
     pub frame_generation_target: Option<u32>,
     /// Its engine (#303) and — for xReveal's — how it makes the in-between frames.
     pub frame_generation_engine: Engine,
+    /// The engines this machine is offered: xReveal's always, the vendor ones whose runtime
+    /// actually runs here (the Engine row hides with only one).
+    pub engine_offered: Vec<Engine>,
+    /// Why the FSR 3 engine is greyed (§2.3), straight from the probe.
+    pub fsr_unavailable: Option<&'static str>,
     pub frame_generation_quality: Quality,
     /// What the Fine-motion probe said (§4): `None` until probed, `Some(false)` hides the chip.
     pub fine_motion: Option<bool>,
@@ -166,6 +171,9 @@ pub enum DrawerEvent {
     FrameGenerationTarget(Option<u32>),
     /// Frame generation's **Quality** changed (#303): how xReveal's engine makes the in-betweens.
     FrameGenerationQuality(Quality),
+    /// Frame generation's **Engine** changed (#303): xReveal's own, or a vendor's whose runtime
+    /// runs here. A saved engine this machine can't run falls back for the session.
+    FrameGenerationEngine(Engine),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -817,11 +825,16 @@ impl SettingsDrawer {
         setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, under)
     }
 
-    /// What Frame generation offers while it's On: the Quality (xReveal's engine; a vendor engine
-    /// would replace it) and the Target.
+    /// What Frame generation offers while it's On: the Engine, then the Quality (xReveal's
+    /// engine; a vendor engine replaces it) and the Target.
     fn frame_generation_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = theme::palette();
-        let focused = nav::focused("Quality") || nav::focused("Target") || nav::focused("Custom target");
+        let focused = nav::focused("Engine") || nav::focused("Quality") || nav::focused("Target") || nav::focused("Custom target");
+        // A remembered engine this machine can't run fell back to xReveal's for the session
+        // (the hiding rule took its row): say so, and why, right under the setting.
+        let saved = self.model.frame_generation_engine;
+        let fell_back = saved != Engine::Ours && !self.model.engine_offered.iter().any(|e| *e == saved);
+        let fallback = fell_back.then(|| warn(self.model.fsr_unavailable.unwrap_or("That engine doesn't run on this machine; xReveal's is running instead.").into()));
         div()
             .mt_1()
             .pl(px(8.))
@@ -830,16 +843,63 @@ impl SettingsDrawer {
             .flex()
             .flex_col()
             .gap_2()
+            .children(fallback)
+            .child(self.frame_generation_engine(cx))
             .child(self.frame_generation_quality(cx))
             .child(self.frame_generation_target(cx))
             .into_any_element()
+    }
+
+    /// The engine that makes the in-between frames (#303): xReveal's always; a vendor's appears
+    /// only where its runtime actually runs (§2.3's hiding rule — the row hides with just one).
+    /// A saved engine this machine can't run is greyed, keeps its key, and xReveal's runs for
+    /// the session.
+    fn frame_generation_engine(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.model.engine_offered.len() <= 1 {
+            return div().into_any_element();
+        }
+        let saved = self.model.frame_generation_engine;
+        let effective = self.model.engine_offered.iter().find(|e| **e == saved).copied().unwrap_or(Engine::Ours);
+        let names: Vec<&str> = self.model.engine_offered.iter().map(|e| e.label()).collect();
+        let which = chips(
+            "frame-generation-engine",
+            &names,
+            self.model.engine_offered.iter().position(|e| *e == effective).unwrap_or(0),
+            cx.listener(|this, i: &usize, _, cx| {
+                if let Some(e) = this.model.engine_offered.get(*i) {
+                    this.set_frame_generation_engine(*e, cx);
+                }
+            }),
+        );
+        // The saved engine this machine can't run: xReveal's runs instead, and the row says why.
+        let note = (saved != Engine::Ours && saved != effective)
+            .then(|| warn(self.model.fsr_unavailable.unwrap_or("That engine doesn't run on this machine.").into()));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Engine"))
+            .child(which)
+            .children(note)
+            .into_any_element()
+    }
+
+    fn set_frame_generation_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if engine != self.model.frame_generation_engine {
+            self.model.frame_generation_engine = engine;
+            cx.emit(DrawerEvent::FrameGenerationEngine(engine));
+            cx.notify();
+        }
     }
 
     /// The Quality chips (#303): how xReveal's engine makes the in-between frames. Fine motion
     /// appears only while the machine can hold it (§4's probe); a saved Fine on a machine that
     /// can't shows Flow chosen and says why. With a vendor engine chosen the row is hidden.
     fn frame_generation_quality(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.model.frame_generation_engine != Engine::Ours {
+        // A vendor engine replaces Quality entirely; a saved-but-unrunnable one falls back to
+        // xReveal's, which has a Quality again.
+        let engine_runs = self.model.engine_offered.iter().any(|e| *e == self.model.frame_generation_engine);
+        if self.model.frame_generation_engine != Engine::Ours && engine_runs {
             return div().into_any_element();
         }
         let fine_hidden = self.model.fine_motion == Some(false);
