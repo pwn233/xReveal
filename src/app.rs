@@ -426,7 +426,31 @@ impl XReveal {
         if crate::drive::wanted() {
             crate::drive::start(window, cx);
         }
+        // Developer affordance, like XREVEAL_SYNTH (not part of any release path): open the
+        // drawer on a chosen tab at startup, so the hands-on drawer checks (#305, #307) are
+        // screenshot-able with no input automation on the machine. Handled in main.rs once
+        // the window is fully up: the drawer's own popup and its spawn both need that.
         this
+    }
+
+    /// The drawer affordance's tick (main.rs, `XREVEAL_DRAWER_TAB`): opens the drawer on
+    /// `tab` once the window has OS focus, and says whether the drawer is now open.
+    pub fn drawer_affordance_tick(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.drawer_open {
+            return true;
+        }
+        if !window.is_window_active() {
+            return false;
+        }
+        self.open_drawer_on(tab, window, cx);
+        true
+    }
+
+    /// The drawer affordance's open step (main.rs, `XREVEAL_DRAWER_TAB`): the drawer's tab,
+    /// then open.
+    pub fn open_drawer_on(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer.update(cx, |d, cx| d.show_tab(tab, cx));
+        self.set_drawer_open(true, window, cx);
     }
 
     /// The last run left its marker (docs/spec/v1.md §2.11): look, off the UI thread, for what it
@@ -1288,6 +1312,7 @@ impl XReveal {
             cx.new(|cx| DrawerWindow::new(model, tab, side, main_entity, main_window, window, cx))
         }) {
             Ok((handle, host)) => {
+                crate::log::info("app", "drawer popup opened");
                 // A first reading for the Input level meter before it's shown (#180): a new
                 // drawer's meter would otherwise say "No sound playing" until the first one, 50 ms
                 // later, and the Audio tab's settings would jump up when that line goes.
@@ -1307,7 +1332,10 @@ impl XReveal {
                 self.drawer_window = Some((handle, host));
                 self.place_popups(window, cx);
             }
-            Err(error) => self.status = format!("Couldn't open settings: {error}"),
+            Err(error) => {
+                crate::log::info("app", format!("drawer popup FAILED: {error}"));
+                self.status = format!("Couldn't open settings: {error}")
+            }
         }
     }
 

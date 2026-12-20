@@ -92,7 +92,7 @@ fn main() {
             ..Default::default()
         };
 
-        let (window, _) = gpui_kit::open_window(options, cx, move |window, cx| {
+        let (window, view) = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("xReveal");
             cx.new(|cx| XReveal::new(window, cx, store, last_run))
         })
@@ -111,6 +111,31 @@ fn main() {
                     setup::WindowMode::Fullscreen => window.on_next_frame(|window, _| app::toggle_borderless(window)),
                     setup::WindowMode::Borderless => window.on_next_frame(|window, cx| app::set_borderless(window, true, None, std::time::Duration::ZERO, cx)),
                     setup::WindowMode::Windowed => {}
+                }
+                // The drawer affordance: XREVEAL_DRAWER_TAB names a tab and the drawer opens
+                // on it once the window has OS focus — a background-launched app gets none
+                // until something grants it (the check script's title-bar click). Developer
+                // only, like XREVEAL_SYNTH; not part of any release path.
+                if let Some(tab) = std::env::var_os("XREVEAL_DRAWER_TAB").map(|t| match t.to_string_lossy().as_ref() {
+                    "display" => crate::drawer::Tab::Display,
+                    "colour" => crate::drawer::Tab::Colour,
+                    "audio" => crate::drawer::Tab::Audio,
+                    "interface" => crate::drawer::Tab::Interface,
+                    _ => crate::drawer::Tab::Source,
+                }) {
+                    view.update(cx, |_, cx| {
+                        cx.spawn_in(window, async move |this, cx| {
+                            for _ in 0..30 {
+                                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                                let opened = this.update_in(cx, |this, window, cx| this.drawer_affordance_tick(tab, window, cx))
+                                .unwrap_or(true);
+                                if opened {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    });
                 }
                 // Closing the window (its close button, Alt+F4) quits, saving the setup on the way
                 // out (#235). The quit starts while the window is still open: once it has gone, so
