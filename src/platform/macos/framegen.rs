@@ -9,9 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLLibrary, MTLPipelineOption, MTLTileRenderPipelineDescriptor,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLOrigin, MTLPipelineOption,
+    MTLResourceOptions, MTLTileRenderPipelineDescriptor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use super::{Texture, VideoPass};
@@ -32,7 +33,7 @@ pub(super) enum Tier {
     Blend,
     /// Flow: today's 8×8 block matching, unchanged — the default.
     Flow,
-    /// Fine motion: 4×4 blocks on the finest level (full 8×8 SAD patch), a quarter-texel refine
+    /// Fine motion: the finest level's blocks (full 8×8 SAD patch), a quarter-texel refine
     /// ring, and the verification mask multiplying the warp weight (#298, §5).
     Fine,
 }
@@ -55,6 +56,107 @@ pub(super) fn tier_for(quality: crate::setup::Quality) -> Tier {
         Some("fine") => Tier::Fine,
         Some("flow") => Tier::Flow,
         _ => quality.into(),
+    }
+}
+
+/// Fine motion's finest-level block side, in half-res texels. 4×4 blocks with the full 8×8 SAD
+/// patch measured best on the PC (#302); the M3 runs 8×8 first — #298's prediction for holding
+/// 120 Hz — and #307's check 7 decides whether that stands or the PC's 4×4 fits. Both sizes run
+/// the quarter-texel ring and the verification mask; the uniforms drive the size, so switching
+/// needs no shader variants. `XREVEAL_FG_FINE_BLOCK=4|8` overrides it for the measurement.
+pub(super) fn fine_block() -> f32 {
+    #[cfg(target_os = "macos")]
+    const DEFAULT: f32 = 8.0;
+    #[cfg(target_os = "windows")]
+    const DEFAULT: f32 = 4.0;
+    match std::env::var("XREVEAL_FG_FINE_BLOCK").ok().and_then(|v| v.parse::<f32>().ok()) {
+        Some(v) if v == 4.0 || v == 8.0 => v,
+        _ => DEFAULT,
+    }
+}
+
+/// The Fine-motion budget (§4): the fine pre-pass's median per game frame at 1080p, over which
+/// the Quality chip hides and the session falls back to Flow. The PC's rig measured 2.99 ms
+/// worst case all-moving (#302) and 0.97 ms on the reel's mixed content; 2.5 ms of budget
+/// leaves the blend and the presentation their room inside 20%.
+pub(super) const FINE_BUDGET_MS: f64 = 2.5;
+
+/// The one-shot Fine-motion probe (§4, #303): 24 timed pairs of the fine pre-pass at 1080p on
+/// the real device, each pair the command buffer's own GPU start→end interval, median per pair.
+/// Runs once, while Frame generation is still finding its cadence, so the frames it would have
+/// generated don't matter yet. `None` on any failure — Fine then stays offered.
+pub(super) fn probe_fine(device: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLCommandQueue>, sh: &Shaders) -> Option<f64> {
+    let (w, h) = (1920u32, 1080u32);
+    let sized = Sized::new(device, w, h, Tier::Fine).ok()?;
+    // Content the search can chew on; its cost doesn't depend on what it finds. The planes go
+    // in through a buffer blit — the pre-pass reads them as it reads the card's.
+    let luma: Vec<u8> = (0..h as usize).flat_map(|row| std::iter::repeat_n((row * 7 % 235) as u8, w as usize)).collect();
+    let chroma = vec![128u8; (w * h / 2) as usize];
+    let y = bytes_texture(device, queue, w, h, MTLPixelFormat::R8Unorm, &luma)?;
+    let uv = bytes_texture(device, queue, w / 2, h / 2, MTLPixelFormat::RG8Unorm, &chroma)?;
+    let info = FrameInfo { width: w, height: h, layout: Layout::Nv12, os_squeezed: false };
+
+    // Eight pairs warm the shaders up untimed; the median of the next 24 is the machine's number.
+    let mut times = Vec::with_capacity(24);
+    for pair in 0..32 {
+        let lum_b = pair % 2;
+        let command_buffer = queue.commandBuffer().ok_or("no probe command buffer").ok()?;
+        let field = pair % 2;
+        pre_pass(sh, &command_buffer, &sized, lum_b, [&y, &uv], info, Some((1 - lum_b, true)), field, Tier::Fine).ok()?;
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        if pair >= 8 {
+            times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0);
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    Some(times[times.len() / 2])
+}
+
+/// One private texture filled with `bytes` through a buffer blit, the way the pre-pass reads it.
+fn bytes_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    w: u32,
+    h: u32,
+    format: MTLPixelFormat,
+    bytes: &[u8],
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w as usize, h as usize, false) };
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = device.newTextureWithDescriptor(&desc)?;
+    let row = w as usize * format_bytes(format);
+    // SAFETY: the buffer copies from `bytes`, which outlives the call.
+    let buffer = unsafe { device.newBufferWithBytes_length_options(NonNull::new_unchecked(bytes.as_ptr() as *mut std::ffi::c_void), bytes.len(), MTLResourceOptions(MTLResourceOptions::StorageModeShared.0))? };
+    let command_buffer = queue.commandBuffer()?;
+    let blit = command_buffer.blitCommandEncoder()?;
+    unsafe {
+        use objc2_metal::MTLBlitCommandEncoder as _;
+        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            &buffer,
+            0,
+            row,
+            row * h as usize,
+            MTLSize { width: w as usize, height: h as usize, depth: 1 },
+            &texture,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+    blit.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    Some(texture)
+}
+
+/// Bytes per pixel for the probe's two formats.
+fn format_bytes(format: MTLPixelFormat) -> usize {
+    match format {
+        MTLPixelFormat::R8Unorm => 1,
+        MTLPixelFormat::RG8Unorm => 2,
+        _ => 0,
     }
 }
 
@@ -187,10 +289,10 @@ impl Sized {
         let (flow, block, dense, verify) = match tier {
             Tier::Blend => (None, None, None, None),
             tier => {
-                // The finest level's block grid: 4×4 blocks on Fine motion, 8×8 otherwise.
+                // The finest level's block grid: Fine motion's block size (`fine_block`), 8×8 otherwise.
                 let at = |lw: u32, lh: u32, k: usize| {
                     if tier == Tier::Fine && k == 0 {
-                        (lw.div_ceil(4), lh.div_ceil(4))
+                        (lw.div_ceil(fine_block() as u32), lh.div_ceil(fine_block() as u32))
                     } else {
                         (lw.div_ceil(8), lh.div_ceil(8))
                     }
@@ -294,7 +396,7 @@ pub(super) fn pre_pass(
         let size = [f.w as f32, f.h as f32, lb[k].w as f32, lb[k].h as f32];
         let search = if coarsest { [8.0, 1.0, 0.0005, 0.9] } else { [2.0, 0.0, 0.002, 0.9] };
         let extra = [if k == 0 { 1.0 } else { 0.0 }, 1.0, history.is_some() as u8 as f32, 0.0];
-        let more = [l0[0], l0[1], if fine && k == 0 { 4.0 } else { 8.0 }, if fine && k == 0 { 1.0 } else { 0.0 }];
+        let more = [l0[0], l0[1], if fine && k == 0 { fine_block() } else { 8.0 }, if fine && k == 0 { 1.0 } else { 0.0 }];
         let inputs = [
             (LUM_A, &*la[k].texture),
             (LUM_B, &*lb[k].texture),
@@ -312,7 +414,7 @@ pub(super) fn pre_pass(
         (OUT_FLOW, out),
         (out.w.div_ceil(8), out.h.div_ceil(8)),
     )?;
-    let more = [l0[0], l0[1], if fine { 4.0 } else { 8.0 }, if fine { 1.0 } else { 0.0 }];
+    let more = [l0[0], l0[1], if fine { fine_block() } else { 8.0 }, if fine { 1.0 } else { 0.0 }];
     dispatch(
         command_buffer,
         &sh.select,

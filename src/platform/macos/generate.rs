@@ -33,7 +33,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAMetalDrawable};
 
-use super::framegen::{Shaders, Sized, Tier, blend, copy, pre_pass, tier_for};
+use super::framegen::{FINE_BUDGET_MS, Shaders, Sized, Tier, blend, copy, pre_pass, probe_fine, tier_for};
 use super::super::surface::Tick;
 use super::{InFlight, Renderer, Texture, luma_step, record_gpu_time, with_luma};
 use crate::platform::macos::capture::PixelBuffer;
@@ -211,6 +211,16 @@ struct Ahead {
 
 /// Runs Frame generation until it turns Off or the slot closes.
 pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<VideoShared>, shaders: &Shaders) -> Result<Ended, String> {
+    // The Fine-motion probe (§4) runs once, before anything generates: over budget, Fine hides
+    // and a session that asked for it uses Flow.
+    if lock(&shared.framegen).fine_ok.is_none() {
+        let fine_ms = probe_fine(&r.target.device, &r.pass.queue, shaders);
+        let mut fg = lock(&shared.framegen);
+        fg.fine_ok = Some(fine_ms.is_some_and(|ms| ms <= FINE_BUDGET_MS));
+        if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
+            fg.quality = crate::setup::Quality::Flow;
+        }
+    }
     let mut g = Generator::new(shaders, lock(&shared.framegen).quality);
     loop {
         let (on, screen_hz, minimised) = {
