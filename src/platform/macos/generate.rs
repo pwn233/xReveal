@@ -251,6 +251,9 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
     // and a session that asked for it uses Flow.
     if lock(&shared.framegen).fine_ok.is_none() {
         let fine_ms = probe_fine(&r.target.device, &r.pass.queue, shaders);
+        if let Some(ms) = fine_ms {
+            crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})"));
+        }
         let mut fg = lock(&shared.framegen);
         fg.fine_ok = Some(fine_ms.is_some_and(|ms| ms <= FINE_BUDGET_MS));
         if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
@@ -272,6 +275,9 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         // MetalFX and the session runs xReveal's.
         if lock(&shared.framegen).engine == Engine::MetalFx && lock(&shared.framegen).metalfx_ok.is_none() {
             let ms = metalfx::probe(&r.target.device, &r.pass.queue);
+            if let Some(ms) = ms {
+                crate::log::info("framegen", &format!("the MetalFX probe measured {ms:.2} ms a pair (budget {})", metalfx::METALFX_BUDGET_MS));
+            }
             lock(&shared.framegen).metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
         }
         // The Quality applies live (#303): the next pair is made by the new tier, the lock and
@@ -285,6 +291,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         // starts at the next pair, the lock and the hold untouched.
         let engine = lock(&shared.framegen).engine;
         if engine != g.engine {
+            crate::log::info("framegen", &format!("the video thread switches engine to {engine:?}"));
             g.set_engine(engine);
         }
         if screen_hz > 0.0 {

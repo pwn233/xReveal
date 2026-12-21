@@ -133,6 +133,7 @@ impl VideoPipeline {
         // The MetalFX engine's device query (ADR 0004), answered once: the same GPU the video
         // thread renders with.
         let metalfx_device = metalfx::device_ok(&target.device);
+        crate::log::info("video", &format!("MetalFX device query: {metalfx_device}"));
         let video_thread = {
             let (slot, shared) = (slot.clone(), shared.clone());
             std::thread::Builder::new()

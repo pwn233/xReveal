@@ -835,6 +835,7 @@ impl XReveal {
             let quality = if engine == crate::setup::Engine::Ours { self.store.setup.frame_generation_quality } else { crate::setup::Quality::Flow };
             video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target, quality);
             video.set_frame_generation_engine(engine);
+            crate::log::info("framegen", &format!("applied: engine {engine:?} quality {quality:?} on {}", self.store.setup.frame_generation));
         }
     }
 
