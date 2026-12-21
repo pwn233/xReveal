@@ -242,12 +242,6 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
             fg.quality = crate::setup::Quality::Flow;
         }
     }
-    // The MetalFX probe (§4, ADR 0004) runs once, when the machine is asked for the engine:
-    // over budget, the Engine row hides MetalFX and the session runs xReveal's.
-    if lock(&shared.framegen).engine == Engine::MetalFx && lock(&shared.framegen).metalfx_ok.is_none() {
-        let ms = metalfx::probe(&r.target.device, &r.pass.queue);
-        lock(&shared.framegen).metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
-    }
     let mut g = Generator::new(shaders, lock(&shared.framegen).quality);
     loop {
         let (on, screen_hz, minimised) = {
@@ -257,6 +251,13 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         if !on {
             g.leave(r);
             return Ok(Ended::Off);
+        }
+        // The MetalFX probe (§4, ADR 0004) runs once, when the machine is asked for the engine —
+        // at generation's start, or live at the switch. Over budget, the Engine row hides
+        // MetalFX and the session runs xReveal's.
+        if lock(&shared.framegen).engine == Engine::MetalFx && lock(&shared.framegen).metalfx_ok.is_none() {
+            let ms = metalfx::probe(&r.target.device, &r.pass.queue);
+            lock(&shared.framegen).metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
         }
         // The Quality applies live (#303): the next pair is made by the new tier, the lock and
         // the hold untouched. The developer override (`XREVEAL_FG_TIER`) still wins.

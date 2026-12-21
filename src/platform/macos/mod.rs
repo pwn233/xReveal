@@ -256,7 +256,9 @@ impl VideoPipeline {
         let (identity, _) = self.wanted.as_ref()?;
         let started = self.started;
         Some(Observed {
-            connected: capture::is_connected(&identity.os_id),
+            // The synthetic reel is always "connected": it isn't an AVCaptureDevice, so the
+            // device lookup can't see it (XREVEAL_SYNTH=1, developer-only).
+            connected: (synth_enabled() && identity.os_id == "synth://reel") || capture::is_connected(&identity.os_id),
             busy: matches!(self.open_error, Some(OpenError::Busy(_))),
             since_start: started.map_or_else(Default::default, |t| t.elapsed()),
             since_frame: self.slot.last_put().filter(|t| started.is_some_and(|s| *t >= s)).map(|t| t.elapsed()),
