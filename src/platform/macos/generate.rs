@@ -28,6 +28,7 @@ use objc2_core_foundation::{CFRunLoop, CFRunLoopRunResult, kCFRunLoopDefaultMode
 use objc2_core_video::{CVPixelBufferGetHeightOfPlane, CVPixelBufferGetWidthOfPlane};
 use objc2_foundation::{NSDefaultRunLoopMode, NSOperatingSystemVersion, NSProcessInfo, NSRunLoop};
 use objc2_metal::{
+    MTLCommandBufferStatus,
     MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLDrawable, MTLPixelFormat, MTLStorageMode,
     MTLTexture, MTLTextureDescriptor, MTLTextureUsage,
 };
@@ -216,6 +217,20 @@ struct Generator<'s> {
     b_capture: f64,
     /// The engine's failed start said its plain line once this session.
     reported_engine: bool,
+    /// Command buffers in flight, polled for completion each refresh (#307): the completed
+    /// handlers stopped firing on this macOS (27.2.1) — a committed buffer's handler ran once,
+    /// ever, and every GPU-time number read through them sat near zero (and each copy's held
+    /// capture frame leaked, starving the pool for ~2100 drops a run). The buffers stay
+    /// retained here until `status()` says Completed, then their GPU span counts; anything
+    /// they hold (a capture frame, until its copy is done) goes with them.
+    gpu_pending: std::collections::VecDeque<GpuPending>,
+}
+
+/// One in-flight command buffer the GPU-time poll will record, with whatever must outlive it.
+struct GpuPending {
+    buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    /// The capture frame whose IOSurface the copy reads, kept until the GPU is done with it.
+    _held: Option<PixelBuffer>,
 }
 
 /// A pre-pass run ahead, after a refresh's draw, for the next new game frame waiting (#265): on the
@@ -265,6 +280,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         if tier != g.tier {
             g.set_quality(tier);
         }
+        g.record_completed(&shared);
         // The Engine applies live too (ADR 0004): generation pauses a pair, the new engine
         // starts at the next pair, the lock and the hold untouched.
         let engine = lock(&shared.framegen).engine;
@@ -335,6 +351,19 @@ impl<'s> Generator<'s> {
             a_capture: 0.0,
             b_capture: 0.0,
             reported_engine: false,
+            gpu_pending: Default::default(),
+        }
+    }
+
+    /// Records every in-flight command buffer that has completed, oldest first. Polled each
+    /// refresh: the completed handlers stopped firing on this macOS (see `gpu_pending`).
+    fn record_completed(&mut self, shared: &VideoShared) {
+        while let Some(front) = self.gpu_pending.front()
+            && front.buffer.status() == MTLCommandBufferStatus::Completed
+        {
+            if let Some(pending) = self.gpu_pending.pop_front() {
+                record_gpu_time(shared, &pending.buffer);
+            }
         }
     }
 
@@ -491,13 +520,9 @@ impl<'s> Generator<'s> {
         for (from, to) in source.iter().zip(planes.planes.iter().take(source.len())) {
             copy(self.shaders, &command_buffer, from, to)?;
         }
-        // The capture buffer stays retained until the copy is done, then goes back to the card.
-        let shared = r.shared.clone();
-        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            let _held = &frame;
-            record_gpu_time(&shared, unsafe { done.as_ref() });
-        });
-        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        // The capture buffer stays retained (with the poll entry) until the copy is done, then
+        // goes back to the card.
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: Some(frame.clone()) });
         command_buffer.commit();
         self.schedule.push_waiting(Waiting { planes, info, real });
         Ok(())
@@ -673,9 +698,7 @@ impl<'s> Generator<'s> {
         let dt = (capture - self.schedule.b_moment().unwrap_or(capture)).max(0.001) as f32;
         fx.encode_pair(&command_buffer, dt, !self.schedule.field_history)?;
         self.fx_encoded_for = capture;
-        let shared_for_gpu = r.shared.clone();
-        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| record_gpu_time(&shared_for_gpu, unsafe { done.as_ref() }));
-        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
         command_buffer.commit();
         Ok(())
     }
@@ -698,9 +721,7 @@ impl<'s> Generator<'s> {
         // The current B becomes A when this frame is taken in.
         let pair = self.schedule.has_b();
         self.ahead = Some(self.run_pre_pass(&command_buffer, &planes, info, capture, pair)?);
-        let shared = r.shared.clone();
-        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| record_gpu_time(&shared, unsafe { done.as_ref() }));
-        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
         command_buffer.commit();
         Ok(())
     }
@@ -745,9 +766,7 @@ impl<'s> Generator<'s> {
             }
         });
         unsafe { update.drawable.addPresentedHandler(RcBlock::as_ptr(&on_presented)) };
-        let gpu_shared = shared.clone();
-        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| record_gpu_time(&gpu_shared, unsafe { done.as_ref() }));
-        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
         // At once, as Off does: presenting at the clock's target time put each picture on screen
         // ~25 ms after it (#265).
         command_buffer.presentDrawable(ProtocolObject::from_ref(&*update.drawable));
