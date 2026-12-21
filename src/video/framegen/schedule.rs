@@ -454,6 +454,20 @@ impl<P, F: Timed> Schedule<P, F> {
         self.a.is_some()
     }
 
+    /// The pair's game-clock interval: B's moment minus A's. The engine's `deltaTime` (ADR 0004)
+    /// scales its motion by it.
+    pub fn pair_interval(&self) -> f64 {
+        match (&self.a, &self.b) {
+            (Some(a), Some(b)) => (b.moment - a.moment).max(0.001),
+            _ => 0.033,
+        }
+    }
+
+    /// The moment of the frame the pair runs to (`b`), if there is one yet.
+    pub fn b_moment(&self) -> Option<f64> {
+        self.b.as_ref().map(|b| b.moment)
+    }
+
     /// The last new game frame taken in.
     pub fn info(&self) -> Option<FrameInfo> {
         self.info

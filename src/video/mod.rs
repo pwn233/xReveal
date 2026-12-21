@@ -39,10 +39,18 @@ pub struct FrameGenShared {
     /// How xReveal's engine makes the in-between frames (#303; the UI writes it, the video thread
     /// follows within a pair — it may force this down to Flow when the probe hides Fine motion).
     pub quality: crate::setup::Quality,
+    /// Which engine makes the in-betweens (#303; the UI writes what the machine can run, the
+    /// video thread writes back what actually runs — a vendor engine that failed to start falls
+    /// back to xReveal's with a plain line, ADR 0004).
+    pub engine: crate::setup::Engine,
     /// Whether this machine can hold Fine motion: `None` until a probe ran, `Some(false)` when its
     /// pre-pass missed the budget (§4) so the chip hides and the quality falls back to Flow (the
     /// video thread writes it after probing).
     pub fine_ok: Option<bool>,
+    /// Whether this machine can hold the MetalFX engine (§4's probe, ADR 0004): `None` until the
+    /// video thread probed it, `Some(false)` when it can't — the Engine row hides MetalFX and the
+    /// session runs xReveal's (the video thread writes it after probing).
+    pub metalfx_ok: Option<bool>,
     /// The monitor's refresh rate while it runs, for the Target row's warning (the video thread
     /// writes it; 0 until known).
     pub refresh_hz: f64,

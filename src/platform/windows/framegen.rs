@@ -399,6 +399,13 @@ struct Generator<'s> {
 
 /// Runs Frame generation until it turns Off or the slot closes.
 pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoShared>, shaders: &Shaders) -> Result<Ended> {
+    // No vendor engine runs here yet — the D3D11↔D3D12 bridge is parked until a vendor runtime
+    // that can create a context exists (#307) — so whatever the UI handed in, xReveal's engine
+    // runs, with a plain line. (MetalFX is macOS's own; FSR 3's create faults in AMD's binary.)
+    if lock(&shared.framegen).engine != crate::setup::Engine::Ours {
+        eprintln!("video: no vendor engine is integrated on Windows yet; xReveal's engine runs");
+        lock(&shared.framegen).engine = crate::setup::Engine::Ours;
+    }
     // The Fine-motion probe (§4) runs once, before anything generates: over budget, Fine hides
     // and a session that asked for it uses Flow.
     if lock(&shared.framegen).fine_ok.is_none() {

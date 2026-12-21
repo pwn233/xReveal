@@ -34,12 +34,14 @@ use objc2_metal::{
 use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAMetalDrawable};
 
 use super::framegen::{FINE_BUDGET_MS, Shaders, Sized, Tier, blend, copy, pre_pass, probe_fine, tier_for};
+use super::super::metalfx;
 use super::super::surface::Tick;
 use super::{InFlight, Renderer, Texture, luma_step, record_gpu_time, with_luma};
 use crate::platform::macos::capture::PixelBuffer;
+use crate::setup::Engine;
 use crate::video::framegen::schedule::{Capture, FormatKey, Schedule, Waiting};
 use crate::video::framegen::{self as rules, State};
-use crate::video::picture::{self, FrameInfo, Layout};
+use crate::video::picture::{self, FrameInfo, Layout, Plan, PictureSettings};
 use crate::video::slot::{FrameSlot, Taken};
 use crate::video::timing::Stamps;
 use crate::video::{VideoShared, lock};
@@ -195,6 +197,25 @@ struct Generator<'s> {
     /// next new game frame waiting, into the other.
     field: usize,
     ahead: Option<Ahead>,
+    /// The engine making the in-betweens (ADR 0004): xReveal's shaders, or MetalFX. The UI
+    /// writes the machine's answer; a vendor start that fails falls back to xReveal's with a
+    /// plain line, and the video thread writes what actually runs back.
+    engine: Engine,
+    /// The MetalFX engine, made for the current source size. `None` on xReveal's engine.
+    fx: Option<metalfx::Interpolator>,
+    /// The capture each engine texture was decoded for (a = the pair's older frame, b = the
+    /// newer), and the capture the engine's intermediate was encoded for: take-in compares and
+    /// re-decodes or re-encodes inline when the ahead slot couldn't run (a frame arrived late,
+    /// or was skipped without take-in).
+    fx_a_capture: f64,
+    fx_b_capture: f64,
+    fx_encoded_for: f64,
+    /// The pair's own captures, from take-in: `a_capture` is the frame before this one, `b_capture`
+    /// this one. The fx decode checks compare against them.
+    a_capture: f64,
+    b_capture: f64,
+    /// The engine's failed start said its plain line once this session.
+    reported_engine: bool,
 }
 
 /// A pre-pass run ahead, after a refresh's draw, for the next new game frame waiting (#265): on the
@@ -221,6 +242,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
             fg.quality = crate::setup::Quality::Flow;
         }
     }
+    // The MetalFX probe (§4, ADR 0004) runs once, when the machine is asked for the engine:
+    // over budget, the Engine row hides MetalFX and the session runs xReveal's.
+    if lock(&shared.framegen).engine == Engine::MetalFx && lock(&shared.framegen).metalfx_ok.is_none() {
+        let ms = metalfx::probe(&r.target.device, &r.pass.queue);
+        lock(&shared.framegen).metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
+    }
     let mut g = Generator::new(shaders, lock(&shared.framegen).quality);
     loop {
         let (on, screen_hz, minimised) = {
@@ -236,6 +263,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         let tier = tier_for(lock(&shared.framegen).quality);
         if tier != g.tier {
             g.set_quality(tier);
+        }
+        // The Engine applies live too (ADR 0004): generation pauses a pair, the new engine
+        // starts at the next pair, the lock and the hold untouched.
+        let engine = lock(&shared.framegen).engine;
+        if engine != g.engine {
+            g.set_engine(engine);
         }
         if screen_hz > 0.0 {
             g.schedule.refresh_hz = screen_hz;
@@ -293,7 +326,25 @@ impl<'s> Generator<'s> {
             reported: false,
             field: 0,
             ahead: None,
+            engine: Engine::Ours,
+            fx: None,
+            fx_a_capture: 0.0,
+            fx_b_capture: 0.0,
+            fx_encoded_for: 0.0,
+            a_capture: 0.0,
+            b_capture: 0.0,
+            reported_engine: false,
         }
+    }
+
+    /// The plan that maps the whole source into a target of its own size: the identity the
+    /// engine's colour textures decode with (no letterboxing, no stretch — the engine wants
+    /// the full picture).
+    fn identity_plan(info: FrameInfo) -> Plan {
+        let (w, h) = (info.width as f64, info.height as f64);
+        let mut settings = PictureSettings::default();
+        settings.target_ratio = picture::TargetRatio(w / h);
+        picture::plan(info, &settings, (w, h))
     }
 
     /// The Quality changed in the drawer (#303): it applies at the next pair. The field textures
@@ -303,6 +354,20 @@ impl<'s> Generator<'s> {
     fn set_quality(&mut self, tier: Tier) {
         if tier != self.tier {
             self.tier = tier;
+            self.sized = None;
+            self.schedule.field_history = false;
+            self.schedule.flow_valid = false;
+            self.ahead = None;
+        }
+    }
+
+    /// The Engine changed in the drawer (ADR 0004): it applies at the next pair the same way —
+    /// both sides' textures go (the pre-pass's and the engine's), one pair regenerates them, and
+    /// the lock, the hold and the sound delay don't change.
+    fn set_engine(&mut self, engine: Engine) {
+        if engine != self.engine {
+            self.engine = engine;
+            self.fx = None;
             self.sized = None;
             self.schedule.field_history = false;
             self.schedule.flow_valid = false;
@@ -399,7 +464,7 @@ impl<'s> Generator<'s> {
         let tick = self.schedule.refresh(now, shared);
         let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
         if let Some(next) = tick.take_in {
-            self.take_in(r, &command_buffer, next)?;
+            self.take_in(r, &command_buffer, next, shared)?;
         }
         // Each real frame is timed to when its own moment is on screen.
         let on_screen = self.schedule.shown(tick.moment, tick.new_picture);
@@ -439,10 +504,14 @@ impl<'s> Generator<'s> {
 
     /// A new game frame becomes B: B's planes become A's, the old A's are kept for the next copy.
     /// Its pre-pass was usually run ahead; if not (it came in on this refresh, or a new size), it's
-    /// encoded into `command_buffer` before the blend.
-    fn take_in(&mut self, r: &Renderer, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, next: Waiting<Owned>) -> Result<(), String> {
+    /// encoded into `command_buffer` before the blend. On the MetalFX engine the same moment is
+    /// the pair swap (and, when the ahead slot couldn't run, the inline decode and interpolation).
+    fn take_in(&mut self, r: &Renderer, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, next: Waiting<Owned>, shared: &VideoShared) -> Result<(), String> {
         let Waiting { planes, info, real } = next;
         let (w, h) = (info.width, info.height);
+        if self.engine == Engine::MetalFx {
+            return self.take_in_fx(r, command_buffer, planes, info, real.stamps.capture, shared);
+        }
         if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
             self.sized = None;
             self.sized = Some(Sized::new(&r.target.device, w, h, self.tier)?);
@@ -460,6 +529,78 @@ impl<'s> Generator<'s> {
                 self.run_pre_pass(command_buffer, &planes, info, real.stamps.capture, pair)?
             }
         };
+        self.field = ahead.field;
+        self.schedule.flow_valid = ahead.flow_valid;
+        if let Some(old_a) = std::mem::replace(&mut self.a_planes, self.b_planes.replace(planes)) {
+            self.schedule.give_back(old_a);
+        }
+        Ok(())
+    }
+
+    /// Take-in on the MetalFX engine: the engine textures keep mirroring the schedule's pair —
+    /// `a` the pair's older decode, `b` the newer's — so take-in only fills what the ahead slot
+    /// couldn't (a frame arrived late, or was skipped without take-in): the missing decode, or
+    /// this pair's interpolation, inline, as the ours path's inline pre-pass does. The engine is
+    /// made for the source size; one that won't start falls back to xReveal's with a plain line.
+    fn take_in_fx(&mut self, r: &Renderer, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, planes: Owned, info: FrameInfo, capture: f64, shared: &VideoShared) -> Result<(), String> {
+        let (w, h) = (info.width, info.height);
+        if self.fx.as_ref().map(|fx| fx.size) != Some((w, h)) {
+            self.fx = None;
+            self.fx_a_capture = 0.0;
+            self.fx_b_capture = 0.0;
+            self.fx_encoded_for = 0.0;
+            match metalfx::Interpolator::new(&r.target.device, w, h) {
+                Some(fx) => self.fx = Some(fx),
+                None => {
+                    if !std::mem::replace(&mut self.reported_engine, true) {
+                        eprintln!("video: MetalFX didn't start; Frame generation runs xReveal's engine");
+                    }
+                    self.engine = Engine::Ours;
+                    lock(&shared.framegen).engine = Engine::Ours;
+                    self.sized = None;
+                    return self.take_in_ours_fallback(r, command_buffer, planes, info, capture);
+                }
+            }
+        }
+        // The pair's older side: its decode was prepared by the previous ahead slot (the swap),
+        // unless what it decoded wasn't this frame (a skip) — then decode A's own planes here.
+        // The pair's own captures (`a_capture`, `b_capture`) are the generator's truth; the fx
+        // captures say which decode each engine texture holds.
+        let plan = Self::identity_plan(info);
+        if self.fx_a_capture != self.a_capture
+            && let (Some(fx), Some(a_planes)) = (self.fx.as_mut(), self.a_planes.as_ref())
+        {
+            r.pass.encode(command_buffer, &fx.a, [&a_planes.planes[0], &a_planes.planes[1]], &plan)?;
+            self.fx_a_capture = self.a_capture;
+        }
+        if self.fx_b_capture != capture {
+            let fx = self.fx.as_mut().expect("matched size just now");
+            r.pass.encode(command_buffer, &fx.b, [&planes.planes[0], &planes.planes[1]], &plan)?;
+            self.fx_b_capture = capture;
+        }
+        if self.fx_encoded_for != capture {
+            let fx = self.fx.as_mut().expect("matched size just now");
+            fx.encode_pair(command_buffer, self.schedule.pair_interval() as f32, !self.schedule.field_history)?;
+            self.fx_encoded_for = capture;
+        }
+        self.a_capture = self.b_capture;
+        self.b_capture = capture;
+        if let Some(old_a) = std::mem::replace(&mut self.a_planes, self.b_planes.replace(planes)) {
+            self.schedule.give_back(old_a);
+        }
+        Ok(())
+    }
+
+    /// The ours path of take-in, after the engine fell back: the pre-pass textures may need
+    /// making, and this pair's pre-pass runs inline (no ahead slot was kept for the engine).
+    fn take_in_ours_fallback(&mut self, r: &Renderer, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, planes: Owned, info: FrameInfo, capture: f64) -> Result<(), String> {
+        let (w, h) = (info.width, info.height);
+        if self.sized.as_ref().map(|s| s.key) != Some((w, h)) {
+            self.sized = Some(Sized::new(&r.target.device, w, h, self.tier)?);
+            self.schedule.field_history = false;
+        }
+        let pair = self.schedule.has_pair();
+        let ahead = self.run_pre_pass(command_buffer, &planes, info, capture, pair)?;
         self.field = ahead.field;
         self.schedule.flow_valid = ahead.flow_valid;
         if let Some(old_a) = std::mem::replace(&mut self.a_planes, self.b_planes.replace(planes)) {
@@ -495,7 +636,50 @@ impl<'s> Generator<'s> {
     }
 
     /// Runs the next waiting frame's pre-pass in a command buffer of its own, unless it has run.
+    /// The ahead-running slot (ADR 0003/0004): the next waiting frame's pre-pass on xReveal's
+    /// engine, or the engine's decode + interpolation for the next pair on MetalFX.
     fn pre_pass_ahead(&mut self, r: &Renderer) -> Result<(), String> {
+        if self.engine == Engine::MetalFx {
+            return self.interp_ahead(r);
+        }
+        self.pre_pass_ours_ahead(r)
+    }
+
+    /// The MetalFX ahead slot: the next waiting frame decodes into the engine's newer colour
+    /// texture (the older one rotated there first), then the NEXT pair's interpolation encodes —
+    /// the intermediate its generated refreshes will show, ready one pair early, exactly where
+    /// the ours path's ahead pre-pass sits. One command buffer, the GPU time it records counts
+    /// toward the video pass's `gpu_pct` like every other frame-generation command buffer.
+    fn interp_ahead(&mut self, r: &Renderer) -> Result<(), String> {
+        let Some(next) = self.schedule.next_waiting() else { return Ok(()) };
+        let capture = next.real.stamps.capture;
+        if self.fx.as_ref().map(|fx| fx.size) != Some((next.info.width, next.info.height)) {
+            return Ok(()); // a new size gets its textures when it's taken in
+        }
+        if self.fx_b_capture == capture {
+            return Ok(()); // this frame's decode is already in
+        }
+        let Some(fx) = self.fx.as_mut() else { return Ok(()) };
+        let (planes, info) = (Owned { planes: next.planes.planes.clone(), key: next.planes.key }, next.info);
+        let plan = Self::identity_plan(info);
+        fx.swap();
+        self.fx_a_capture = self.fx_b_capture;
+        let command_buffer = r.pass.queue.commandBuffer().ok_or("no command buffer")?;
+        r.pass.encode(&command_buffer, &fx.b, [&planes.planes[0], &planes.planes[1]], &plan)?;
+        self.fx_b_capture = capture;
+        // The pair (schedule.b, waiting): its interval, and a history reset when the schedule
+        // dropped the field (a cut, a new format).
+        let dt = (capture - self.schedule.b_moment().unwrap_or(capture)).max(0.001) as f32;
+        fx.encode_pair(&command_buffer, dt, !self.schedule.field_history)?;
+        self.fx_encoded_for = capture;
+        let shared_for_gpu = r.shared.clone();
+        let done = RcBlock::new(move |done: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| record_gpu_time(&shared_for_gpu, unsafe { done.as_ref() }));
+        unsafe { command_buffer.addCompletedHandler(RcBlock::as_ptr(&done)) };
+        command_buffer.commit();
+        Ok(())
+    }
+
+    fn pre_pass_ours_ahead(&mut self, r: &Renderer) -> Result<(), String> {
         let Some(next) = self.schedule.next_waiting() else { return Ok(()) };
         let capture = next.real.stamps.capture;
         if self.ahead.as_ref().is_some_and(|ahead| ahead.capture == capture) {
@@ -525,16 +709,30 @@ impl<'s> Generator<'s> {
     /// frames in `on_screen` are timed to when it reaches the screen.
     fn draw(&mut self, r: &Renderer, shared: &Arc<VideoShared>, command_buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>, update: &Update, phase: f64, on_screen: &[Stamps]) -> Result<(), String> {
         let target = update.drawable.texture();
-        match (self.schedule.info(), self.b_planes.as_ref(), self.sized.as_ref()) {
-            (Some(info), Some(b), Some(sized)) => {
-                let settings = *lock(&shared.picture);
-                let plan = picture::plan(info, &settings, (target.width() as f64, target.height() as f64));
-                let pair = self.schedule.has_pair();
-                let a = if pair { self.a_planes.as_ref().unwrap_or(b) } else { b };
-                let phase = if pair { phase } else { 1.0 };
-                blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, self.field, phase, self.schedule.flow_valid, self.tier)?;
-            }
-            _ => return Ok(()),
+        let Some(info) = self.schedule.info() else { return Ok(()) };
+        let settings = *lock(&shared.picture);
+        let plan = picture::plan(info, &settings, (target.width() as f64, target.height() as f64));
+        // The engine's refreshes (ADR 0004): phase 0 is the pair's real frame (its own moment has
+        // just passed — schedule.a), the pair's intermediate covers the phases between, and past
+        // the pair's end the real frame holds (as the ours blend's t ≥ 1 does). The refreshes
+        // between repeat the one intermediate — a 2× engine's shown rate is twice the game's.
+        if self.engine == Engine::MetalFx
+            && let Some(fx) = self.fx.as_ref()
+        {
+            let picture = if phase <= 0.0 {
+                &fx.a
+            } else if phase >= 1.0 {
+                &fx.b
+            } else {
+                fx.intermediate()
+            };
+            r.pass.encode_passthrough(&command_buffer, &target, picture, &plan)?;
+        } else {
+            let (Some(b), Some(sized)) = (self.b_planes.as_ref(), self.sized.as_ref()) else { return Ok(()) };
+            let pair = self.schedule.has_pair();
+            let a = if pair { self.a_planes.as_ref().unwrap_or(b) } else { b };
+            let phase = if pair { phase } else { 1.0 };
+            blend(self.shaders, &r.pass, &command_buffer, &target, &plan, [&a.planes[0], &a.planes[1]], [&b.planes[0], &b.planes[1]], sized, self.field, phase, self.schedule.flow_valid, self.tier)?;
         }
 
         let (stats_shared, stamps) = (shared.clone(), on_screen.to_vec());

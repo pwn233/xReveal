@@ -147,6 +147,17 @@ fragment float4 video_fragment(VertexOut in [[stage_in]],
     return float4(shade(first, second, p, source_uv(p, in.uv), int(p.misc.y + 0.5)), 1.0);
 }
 
+// The engine's picture (MetalFX's path, ADR 0004): an already-decoded, already-interpolated
+// colour frame — the video pass's own decode of the pair's planes, or the engine's intermediate
+// — sampled where the plan maps it. The vendor engine shows this instead of the blend mode's
+// planes; the geometry stays the video pass's.
+fragment float4 passthrough_fragment(VertexOut in [[stage_in]],
+                                     texture2d<float> picture [[texture(0)]],
+                                     constant Params& p [[buffer(0)]]) {
+    constexpr sampler bilinear(coord::normalized, filter::linear, address::clamp_to_edge);
+    return float4(picture.sample(bilinear, source_uv(p, in.uv)).rgb, 1.0);
+}
+
 // ---------------------------------------------------------------- Frame generation's blend mode
 //
 // While Frame generation is On (docs/spec/v1.md §3.3, §3.4; ADR 0003), each refresh runs this

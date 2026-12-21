@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use objc2_core_foundation::CFRetained;
+use objc2_core_foundation::{CFDictionary, CFRetained, CFString};
 use objc2_core_video::{
     CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferGetBaseAddressOfPlane, CVPixelBufferGetBytesPerRowOfPlane,
     CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
@@ -27,15 +27,20 @@ use crate::video::timing::Stamps;
 pub use crate::video::synth_content::fps;
 
 /// One frame of the reel, as a CoreVideo pixel buffer the video pass wraps like any capture.
+/// The attributes ask for IOSurface backing: the renderer wraps frames by their IOSurface, and
+/// a plain (memory-only) pixel buffer isn't wrappable.
 fn make_pixel_buffer(bytes: &[u8]) -> Option<CFRetained<CVPixelBuffer>> {
     unsafe {
+        let key = CFString::from_str("IOSurfaceProperties"); // kCVPixelBufferIOSurfacePropertiesAllocationDictionary
+        let props = CFDictionary::<CFString, CFString>::empty();
+        let attrs = CFDictionary::from_slices(&[&*key], &[&*props]);
         let mut out: *mut CVPixelBuffer = std::ptr::null_mut();
         let ret = CVPixelBufferCreate(
             None,
             WIDTH,
             HEIGHT,
             kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-            None,
+            Some(attrs.as_ref()),
             NonNull::from(&mut out),
         );
         if ret != 0 || out.is_null() {

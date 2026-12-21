@@ -27,6 +27,7 @@ use crate::video::timing::{DelaySettings, Summary};
 use crate::video::{VideoShared, lock};
 use capture::{Capture as DeviceCapture, PixelBuffer};
 
+mod metalfx;
 mod synth;
 
 /// The developer synthetic source (`XREVEAL_SYNTH=1`): known ground-truth frames, no device.
@@ -109,6 +110,8 @@ pub struct VideoPipeline {
     layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
     /// GPUI's view, to ask AppKit about the window's screen and whether it's minimised (#265).
     view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    /// Whether this machine's GPU runs the MetalFX engine (ADR 0004's device query).
+    metalfx_device: bool,
 }
 
 impl VideoPipeline {
@@ -127,6 +130,9 @@ impl VideoPipeline {
 
         let slot = Arc::new(FrameSlot::new());
         let shared = Arc::new(VideoShared::default());
+        // The MetalFX engine's device query (ADR 0004), answered once: the same GPU the video
+        // thread renders with.
+        let metalfx_device = metalfx::device_ok(&target.device);
         let video_thread = {
             let (slot, shared) = (slot.clone(), shared.clone());
             std::thread::Builder::new()
@@ -147,6 +153,7 @@ impl VideoPipeline {
             video_thread: Some(video_thread),
             layer,
             view,
+            metalfx_device,
         };
         if show {
             pipeline.show_launch(remembered);
@@ -302,6 +309,36 @@ impl VideoPipeline {
     /// keeps the chip offered, and the M3's hands-on measurement decides its hiding (#307).
     pub fn fine_motion(&self) -> Option<bool> {
         lock(&self.shared.framegen).fine_ok
+    }
+
+    /// Whether this machine can run the MetalFX engine (ADR 0004): the framework's own device
+    /// query, answered once at construction. The §4 budget probe runs at Frame generation's
+    /// start and lands in [`Self::metalfx_ok`].
+    pub fn metalfx_device_ok(&self) -> bool {
+        self.metalfx_device
+    }
+
+    /// Hands the effective engine to the video thread (ADR 0004): it runs it, and writes back
+    /// what actually runs (a failed start falls back to xReveal's with a plain line).
+    pub fn set_frame_generation_engine(&self, engine: crate::setup::Engine) {
+        lock(&self.shared.framegen).engine = engine;
+    }
+
+    /// Which engine actually runs (the video thread writes back a fallback).
+    pub fn frame_generation_engine(&self) -> crate::setup::Engine {
+        lock(&self.shared.framegen).engine
+    }
+
+    /// The Quality the video thread runs (its Fine-motion fallback lives here too).
+    pub fn frame_generation_quality(&self) -> crate::setup::Quality {
+        lock(&self.shared.framegen).quality
+    }
+
+    /// Whether the machine can hold the MetalFX engine (§4's probe): `None` until the video
+    /// thread probed it, `Some(false)` when it can't — the Engine row hides MetalFX and the
+    /// session runs xReveal's.
+    pub fn metalfx_ok(&self) -> Option<bool> {
+        lock(&self.shared.framegen).metalfx_ok
     }
 
     /// The refresh rate Frame generation last saw, once it has run.

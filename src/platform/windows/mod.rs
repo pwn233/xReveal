@@ -422,6 +422,32 @@ impl VideoPipeline {
         lock(&self.shared.framegen).fine_ok
     }
 
+    /// Hands the effective engine to the video thread (ADR 0004). The vendor bridge is parked,
+    /// so the video thread writes xReveal's back — see its run loop.
+    pub fn set_frame_generation_engine(&self, engine: crate::setup::Engine) {
+        lock(&self.shared.framegen).engine = engine;
+    }
+
+    /// Which engine actually runs (the video thread writes back a fallback).
+    pub fn frame_generation_engine(&self) -> crate::setup::Engine {
+        lock(&self.shared.framegen).engine
+    }
+
+    /// The Quality the video thread runs (its Fine-motion fallback lives here too).
+    pub fn frame_generation_quality(&self) -> crate::setup::Quality {
+        lock(&self.shared.framegen).quality
+    }
+
+    /// The MetalFX budget probe's answer: `None` — MetalFX is macOS's own, never offered here.
+    pub fn metalfx_ok(&self) -> Option<bool> {
+        None
+    }
+
+    /// The MetalFX device query: false — MetalFX is macOS's own, never offered here.
+    pub fn metalfx_device_ok(&self) -> bool {
+        false
+    }
+
     /// The refresh rate Frame generation last saw, once it has run.
     pub fn frame_generation_refresh(&self) -> Option<f64> {
         Some(lock(&self.shared.framegen).refresh_hz).filter(|hz| *hz > 0.0)

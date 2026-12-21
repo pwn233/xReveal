@@ -137,6 +137,8 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
 pub struct VideoPass {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The engine path (MetalFX, ADR 0004): an already-decoded colour frame through the plan.
+    passthrough: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// The compiled video shader library, which Frame generation's blend mode is also built from.
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
@@ -148,15 +150,19 @@ impl VideoPass {
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| format!("video shader failed to compile: {}", e.localizedDescription()))?;
         let function = |name: &str| library.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("missing {name}"));
-        let descriptor = MTLRenderPipelineDescriptor::new();
-        let (vertex, fragment) = (function("fullscreen_vertex")?, function("video_fragment")?);
-        descriptor.setVertexFunction(Some(&vertex));
-        descriptor.setFragmentFunction(Some(&fragment));
-        unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        let pipeline = device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|e| format!("video pipeline failed: {}", e.localizedDescription()))?;
-        Ok(Self { queue, pipeline, library })
+        let pipeline_for = |fragment: &str| -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            let (vertex, fragment) = (function("fullscreen_vertex")?, function(fragment)?);
+            descriptor.setVertexFunction(Some(&vertex));
+            descriptor.setFragmentFunction(Some(&fragment));
+            unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            device
+                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .map_err(|e| format!("video pipeline failed: {}", e.localizedDescription()))
+        };
+        let pipeline = pipeline_for("video_fragment")?;
+        let passthrough = pipeline_for("passthrough_fragment")?;
+        Ok(Self { queue, pipeline, passthrough, library })
     }
 
     /// Encodes one frame: clears `target` to black and draws `planes` through `plan`.
@@ -181,6 +187,35 @@ impl VideoPass {
         unsafe {
             encoder.setFragmentTexture_atIndex(Some(planes[0]), 0);
             encoder.setFragmentTexture_atIndex(Some(planes[1]), 1);
+            encoder.setFragmentBytes_length_atIndex(NonNull::from(&plan.params).cast(), size_of::<ShaderParams>(), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Encodes one already-decoded colour frame (the engine path, ADR 0004): `picture` through
+    /// `plan` into `target`. The same geometry the planes would get.
+    pub fn encode_passthrough(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        picture: &ProtocolObject<dyn MTLTexture>,
+        plan: &Plan,
+    ) -> Result<(), String> {
+        let pass = MTLRenderPassDescriptor::new();
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(target));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+        attachment.setStoreAction(MTLStoreAction::Store);
+
+        let encoder = command_buffer.renderCommandEncoderWithDescriptor(&pass).ok_or("no render encoder")?;
+        let vp = plan.viewport;
+        encoder.setRenderPipelineState(&self.passthrough);
+        encoder.setViewport(MTLViewport { originX: vp.x, originY: vp.y, width: vp.width, height: vp.height, znear: 0.0, zfar: 1.0 });
+        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(picture), 0);
             encoder.setFragmentBytes_length_atIndex(NonNull::from(&plan.params).cast(), size_of::<ShaderParams>(), 0);
             encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
         }

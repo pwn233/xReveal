@@ -14,6 +14,7 @@ futures = "0.3"
 # GPUI Kit: GPUI + gpui-component + default assets behind one dependency.
 # https://gpui-kit.com
 gpui-kit = "0.11.0"
+objc2-metal-fx = { version = "0.3.2", features = ["MTLFXFrameInterpolator", "MTLFXDefines", "alloc"] }
 raw-window-handle = "0.6"
 rubato = "5"
 serde = { version = "1.0.229", features = ["derive"] }
