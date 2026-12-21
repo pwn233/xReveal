@@ -25,7 +25,69 @@ use crate::video::signal::{Observed, OpenError};
 use crate::video::slot::FrameSlot;
 use crate::video::timing::{DelaySettings, Summary};
 use crate::video::{VideoShared, lock};
-use capture::{Capture, PixelBuffer};
+use capture::{Capture as DeviceCapture, PixelBuffer};
+
+mod synth;
+
+/// The developer synthetic source (`XREVEAL_SYNTH=1`): known ground-truth frames, no device.
+fn synth_enabled() -> bool {
+    std::env::var("XREVEAL_SYNTH").is_ok_and(|v| v == "1")
+}
+
+fn synth_sources() -> Vec<SourceInfo> {
+    vec![SourceInfo {
+        identity: SourceIdentity { os_id: "synth://reel".into(), serial: None, model: None, name: "Synthetic reel".into() },
+        external: true,
+        formats: vec![source::NativeFormat { width: 1280, height: 720, fps: synth::fps(), pixel: source::PixelKind::Nv12 }],
+    }]
+}
+
+/// Every capture device, plus the synthetic reel when `XREVEAL_SYNTH=1`.
+fn sources_with_synth() -> Vec<SourceInfo> {
+    let mut sources = capture::list_sources();
+    if synth_enabled() {
+        sources.extend(synth_sources());
+    }
+    sources
+}
+
+/// The active capture: a capture device, or the developer synthetic source.
+enum Capture {
+    Device(DeviceCapture),
+    Synth(synth::SynthCapture),
+}
+
+impl Capture {
+    fn stop(&self) {
+        match self {
+            Self::Device(capture) => capture.stop(),
+            Self::Synth(capture) => capture.stop(),
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Device(capture) => capture.description.clone(),
+            Self::Synth(capture) => capture.description(),
+        }
+    }
+
+    /// The (width, height, fps) the source runs at. The reel runs exactly what it says.
+    fn running_format(&self) -> (u32, u32, f64) {
+        match self {
+            Self::Device(capture) => capture.running_format(),
+            Self::Synth(_) => (1280, 720, synth::fps()),
+        }
+    }
+}
+
+/// Starts `os_id`: a capture device, or the synthetic reel when its `os_id` is asked for.
+fn start_capture(slot: Arc<FrameSlot<PixelBuffer>>, os_id: &str, native: source::NativeFormat) -> Result<Capture, OpenError> {
+    if os_id == "synth://reel" {
+        return synth::SynthCapture::start(slot).map(Capture::Synth);
+    }
+    capture::Capture::start(slot, os_id, native).map(Capture::Device)
+}
 
 /// The live picture: the video surface and thread live as long as this does; the capture can be
 /// switched to another Source or Video format without recreating them.
@@ -79,7 +141,7 @@ impl VideoPipeline {
             open_error: None,
             started: None,
             status: "No input found.".into(),
-            sources: capture::list_sources(),
+            sources: sources_with_synth(),
             slot,
             shared,
             video_thread: Some(video_thread),
@@ -119,23 +181,27 @@ impl VideoPipeline {
 
     /// Lists the capture devices again (e.g. after a card is plugged in).
     pub fn refresh_sources(&mut self) {
-        self.sources = capture::list_sources();
+        self.sources = sources_with_synth();
     }
 
     /// Shows Source `os_id` at `choice`, replacing the current capture. The video surface stays;
     /// the picture restarts briefly (docs/spec/v1.md §2.3).
     pub fn switch_to(&mut self, os_id: &str, choice: VideoFormat) -> Result<(), String> {
-        let info = self.sources.iter().find(|s| s.identity.os_id == os_id).ok_or("That input isn't connected.")?;
-        let native = source::best_native(&info.formats, choice).ok_or(format!("{} doesn't offer {choice}.", info.identity.name))?;
-        let identity = info.identity.clone();
+        let (identity, formats) = {
+            let info = self.sources.iter().find(|s| s.identity.os_id == os_id).ok_or("That input isn't connected.")?;
+            (info.identity.clone(), info.formats.clone())
+        };
+        let native = source::best_native(&formats, choice).ok_or_else(|| format!("{} doesn't offer {choice}.", identity.name));
         self.wanted = Some((identity.clone(), choice));
         self.release();
-        let capture = Capture::start(self.slot.clone(), os_id, native).inspect_err(|e| self.open_error = Some(e.clone())).map_err(|e| e.message().to_owned())?;
+        let capture = start_capture(self.slot.clone(), os_id, native?)
+            .inspect_err(|e| self.open_error = Some(e.clone()))
+            .map_err(|e| e.message().to_owned())?;
         self.open_error = None;
         self.current = Some((identity, choice));
         self.started = Some(Instant::now());
         lock(&self.shared.flat).reset();
-        self.status = capture.description.clone();
+        self.status = capture.description();
         self.capture = Some(capture);
         Ok(())
     }
@@ -312,7 +378,7 @@ impl VideoPipeline {
         use crate::video::slot::Taken;
         use std::time::Duration;
         let slot = Arc::new(FrameSlot::<PixelBuffer>::new());
-        let capture = Capture::start(slot.clone(), os_id, native).map_err(|e| e.message().to_owned())?;
+        let capture = start_capture(slot.clone(), os_id, native).map_err(|e| e.message().to_owned())?;
         let started = Instant::now();
         let mut last = None::<Instant>;
         let mut gaps = Vec::new();
@@ -326,7 +392,7 @@ impl VideoPipeline {
             }
         }
         capture.stop();
-        Ok((capture.description.clone(), gaps))
+        Ok((capture.description(), gaps))
     }
 }
 

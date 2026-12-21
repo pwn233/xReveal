@@ -9,6 +9,7 @@ pub mod mjpeg;
 pub mod picture;
 pub mod signal;
 pub mod slot;
+pub mod synth_content;
 pub mod timing;
 
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
