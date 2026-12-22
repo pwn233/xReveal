@@ -112,7 +112,7 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
                     // Keep the previous frame's buffers alive until the GPU is done with them.
                     if let Some(previous) = in_flight.replace(next) {
                         previous.command_buffer.waitUntilCompleted();
-                        record_gpu_time(shared, &previous.command_buffer);
+                        record_gpu_time(shared, &previous.command_buffer, "off-draw");
                     }
                 }
                 Ok(None) => {}
@@ -128,7 +128,7 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
     );
     if let Some(last) = in_flight {
         last.command_buffer.waitUntilCompleted();
-        record_gpu_time(shared, &last.command_buffer);
+        record_gpu_time(shared, &last.command_buffer, "off-draw");
     }
     ended
 }
@@ -239,10 +239,14 @@ const MAX_SURFACES: usize = 16;
 
 /// Everything a submitted frame still needs until the GPU has finished with it.
 /// Adds a completed frame's GPU time to the video pass's total (#218): what a Metal System Trace
-/// shows for it, unlike macOS's per-process counter (#200).
-fn record_gpu_time(shared: &VideoShared, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+/// shows for it, unlike macOS's per-process counter (#200). `tag` names the buffer's work for the
+/// XREVEAL_GPU_DEBUG span log (#307).
+fn record_gpu_time(shared: &VideoShared, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, tag: &str) {
     let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
     if start.is_finite() && end.is_finite() && end > start {
+        if std::env::var_os("XREVEAL_GPU_DEBUG").is_some_and(|v| v == "1") {
+            eprintln!("gpu: {tag} span {start:.3}..{end:.3} = {:.3}", end - start);
+        }
         lock(&shared.gpu).span(std::time::Instant::now(), start, end);
     }
 }
@@ -283,6 +287,13 @@ impl Renderer {
             lock(&shared.stats).presented(stamps, at, false);
         });
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_presented)) };
+        // NOTE (#307): the present rides IN this buffer, deliberately. A split-present buffer
+        // (work commits clean, a tiny buffer presents) was tried and measured worse: on this
+        // OS the buffer windows are scheduler residency, not pure execution, and the buffer
+        // after the present absorbs the remaining flip wait into its own window — the wait
+        // moved into the pre-pass spans, the total went up (42% → 72%). Whatever counted
+        // buffer follows the present in the in-order queue pays the wait; a work-only number
+        // needs per-encoder counter sampling, not window arithmetic.
         command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
         command_buffer.commit();
 

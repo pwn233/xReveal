@@ -231,6 +231,8 @@ struct GpuPending {
     buffer: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
     /// The capture frame whose IOSurface the copy reads, kept until the GPU is done with it.
     _held: Option<PixelBuffer>,
+    /// What kind of work this buffer carries, for the XREVEAL_GPU_DEBUG span log (#307).
+    tag: &'static str,
 }
 
 /// A pre-pass run ahead, after a refresh's draw, for the next new game frame waiting (#265): on the
@@ -369,7 +371,7 @@ impl<'s> Generator<'s> {
             && front.buffer.status() == MTLCommandBufferStatus::Completed
         {
             if let Some(pending) = self.gpu_pending.pop_front() {
-                record_gpu_time(shared, &pending.buffer);
+                record_gpu_time(shared, &pending.buffer, pending.tag);
             }
         }
     }
@@ -430,7 +432,7 @@ impl<'s> Generator<'s> {
                 crate::video::mark_first_present();
                 if let Some(previous) = self.in_flight.replace(next) {
                     previous.command_buffer.waitUntilCompleted();
-                    record_gpu_time(&r.shared, &previous.command_buffer);
+                    record_gpu_time(&r.shared, &previous.command_buffer, "off-draw");
                 }
             }
             Ok(None) => {}
@@ -529,7 +531,7 @@ impl<'s> Generator<'s> {
         }
         // The capture buffer stays retained (with the poll entry) until the copy is done, then
         // goes back to the card.
-        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: Some(frame.clone()) });
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: Some(frame.clone()), tag: "fg-copy" });
         command_buffer.commit();
         self.schedule.push_waiting(Waiting { planes, info, real });
         Ok(())
@@ -705,7 +707,7 @@ impl<'s> Generator<'s> {
         let dt = (capture - self.schedule.b_moment().unwrap_or(capture)).max(0.001) as f32;
         fx.encode_pair(&command_buffer, dt, !self.schedule.field_history)?;
         self.fx_encoded_for = capture;
-        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None, tag: "fg-interp" });
         command_buffer.commit();
         Ok(())
     }
@@ -728,7 +730,7 @@ impl<'s> Generator<'s> {
         // The current B becomes A when this frame is taken in.
         let pair = self.schedule.has_b();
         self.ahead = Some(self.run_pre_pass(&command_buffer, &planes, info, capture, pair)?);
-        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None, tag: "fg-prepass" });
         command_buffer.commit();
         Ok(())
     }
@@ -773,9 +775,14 @@ impl<'s> Generator<'s> {
             }
         });
         unsafe { update.drawable.addPresentedHandler(RcBlock::as_ptr(&on_presented)) };
-        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None });
+        self.gpu_pending.push_back(GpuPending { buffer: command_buffer.clone(), _held: None, tag: "fg-draw" });
         // At once, as Off does: presenting at the clock's target time put each picture on screen
         // ~25 ms after it (#265).
+        // NOTE (#307): the present rides IN this buffer, deliberately. A split-present buffer
+        // was tried and measured worse (42% → 72%): the buffer windows are scheduler residency,
+        // not pure execution, so the buffer after the present absorbs the remaining flip wait —
+        // the wait moved into the pre-pass spans instead of leaving the metric. A work-only
+        // number needs per-encoder counter sampling, not window arithmetic.
         command_buffer.presentDrawable(ProtocolObject::from_ref(&*update.drawable));
         command_buffer.commit();
         crate::video::mark_first_present();
