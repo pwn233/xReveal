@@ -1565,11 +1565,14 @@ fn hint(text: &'static str) -> Div {
 }
 
 /// Why a remembered engine doesn't run here, in that engine's own words (§2.3): FSR 3's comes
-/// from its probe; DLSS's and MetalFX's are what the machine lacks. xReveal's always runs.
+/// from its probe once xReveal runs it (until then, that it doesn't yet); DLSS's and MetalFX's
+/// are what the machine lacks. xReveal's always runs.
 fn unrunnable_reason(engine: Engine, fsr_probe_reason: Option<&'static str>) -> String {
     let why = match engine {
         Engine::Ours => return String::new(),
         Engine::Dlss => "NVIDIA DLSS needs an RTX 40 or 50.",
+        // On a Mac the probe's own reason (Windows-only) is the true one.
+        Engine::Fsr if !crate::platform::FSR_ENGINE_RUNS && cfg!(target_os = "windows") => "AMD FSR 3 doesn't run in xReveal yet.",
         Engine::Fsr => fsr_probe_reason.unwrap_or("AMD FSR 3 doesn't run on this machine."),
         Engine::MetalFx if cfg!(target_os = "macos") => "Apple MetalFX can't hold this Mac's refresh.",
         Engine::MetalFx => "Apple MetalFX runs only on a Mac.",
@@ -1903,8 +1906,13 @@ mod tests {
         let fsr_probe = Some("FSR 3's frame generation doesn't run on this machine.");
         // The old note used FSR 3's probe reason for every engine, so a remembered DLSS read as FSR.
         assert_eq!(unrunnable_reason(Engine::Dlss, fsr_probe), "NVIDIA DLSS needs an RTX 40 or 50. xReveal's engine is running instead.");
-        assert!(unrunnable_reason(Engine::Fsr, fsr_probe).starts_with("FSR 3's frame generation doesn't run"));
+        if crate::platform::FSR_ENGINE_RUNS || !cfg!(target_os = "windows") {
+            assert!(unrunnable_reason(Engine::Fsr, fsr_probe).starts_with("FSR 3's frame generation doesn't run"));
+        } else {
+            assert_eq!(unrunnable_reason(Engine::Fsr, fsr_probe), "AMD FSR 3 doesn't run in xReveal yet. xReveal's engine is running instead.");
+        }
         assert!(unrunnable_reason(Engine::Fsr, None).starts_with("AMD FSR 3 doesn't run"));
+        assert_eq!(unrunnable_reason(Engine::Fsr, Some("FSR 3 is Windows-only.")).starts_with("FSR 3 is Windows-only."), !cfg!(target_os = "windows"), "a Mac keeps the probe's reason");
         assert!(unrunnable_reason(Engine::MetalFx, None).contains("Apple MetalFX"));
         assert_eq!(unrunnable_reason(Engine::Ours, fsr_probe), "");
     }

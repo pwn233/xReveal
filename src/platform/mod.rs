@@ -325,6 +325,12 @@ pub fn frame_generation_supported() -> bool {
     true
 }
 
+/// Whether xReveal can run AMD FSR 3 as an engine. Not yet: Windows runs no vendor engine (the
+/// D3D11↔D3D12 bridge is parked, `windows/framegen.rs`), so FSR 3 is never offered or chosen,
+/// and its probe doesn't start, even where AMD's runtime would create a context. A remembered
+/// FSR 3 shows greyed with that reason. Turning this on is the switch once the engine lands.
+pub const FSR_ENGINE_RUNS: bool = false;
+
 /// What the FSR 3 probe has said so far (#307). `Pending` until the handshake child lands its
 /// answer — the drawer renders with xReveal's engine alone and re-renders when it resolves,
 /// rather than blocking the UI thread on a process spawn.
