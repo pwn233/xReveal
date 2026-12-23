@@ -107,8 +107,10 @@ impl Interpolator {
 /// The one-shot MetalFX probe (§4, ADR 0004): 24 timed interpolation pairs at 1080p on the real
 /// device, each pair the command buffer's own GPU start→end interval, median per pair — the
 /// same shape as the Fine-motion probe. Runs once, at Frame generation's start while the
-/// cadence is still finding itself. `None` on any failure — the engine then stays offered
-/// only by device support, and the generation attempt falls back with a plain line.
+/// cadence is still finding itself. `None` on any failure, and MetalFX then hides as if over
+/// budget: a probe that can't even build the interpolator means the engine can't run here.
+/// (Unlike the Fine-motion probe's failure, which says nothing about the machine and keeps
+/// Fine offered, #308.)
 pub(super) fn probe(device: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLCommandQueue>) -> Option<f64> {
     let (w, h) = (1920u32, 1080u32);
     let mut interp = Interpolator::new(device, w, h)?;

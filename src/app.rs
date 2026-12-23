@@ -850,7 +850,9 @@ impl XReveal {
     /// once the vendor answer lands (#307).
     fn engine_in_use(&self) -> crate::setup::Engine {
         match self.store.setup.frame_generation_engine {
-            crate::setup::Engine::Fsr if crate::platform::fsr_probe() == crate::platform::FsrProbe::Available => crate::setup::Engine::Fsr,
+            crate::setup::Engine::Fsr if crate::platform::FSR_ENGINE_RUNS && crate::platform::fsr_probe() == crate::platform::FsrProbe::Available => {
+                crate::setup::Engine::Fsr
+            }
             crate::setup::Engine::MetalFx
                 if self.video.as_ref().is_some_and(|v| v.metalfx_device_ok() && v.metalfx_ok() != Some(false)) =>
             {
@@ -889,7 +891,8 @@ impl XReveal {
         if let Some(video) = &self.video {
             video.follow_screen();
         }
-        if self.video.as_ref().and_then(|v| v.current()).is_some() {
+        // No probe while xReveal can't run FSR 3: its answer couldn't be used (FSR_ENGINE_RUNS).
+        if crate::platform::FSR_ENGINE_RUNS && self.video.as_ref().and_then(|v| v.current()).is_some() {
             crate::platform::fsr_probe_start();
         }
         let probe = crate::platform::fsr_probe();
@@ -1133,7 +1136,7 @@ impl XReveal {
             // and with only one engine the row disappears (§2.3).
             engine_offered: {
                 let mut offered = vec![crate::setup::Engine::Ours];
-                if matches!(self.fsr_probe, crate::platform::FsrProbe::Available) {
+                if crate::platform::FSR_ENGINE_RUNS && matches!(self.fsr_probe, crate::platform::FsrProbe::Available) {
                     offered.push(crate::setup::Engine::Fsr);
                 }
                 if self.metalfx_offered() {
