@@ -986,14 +986,21 @@ format = false
     #[test]
     fn autosave_waits_for_quiet_then_writes_the_latest() {
         let dir = TempDir::new("autosave");
-        let mut autosave = Autosave::new(dir.file(), Duration::from_millis(150));
+        let quiet = Duration::from_millis(150);
+        let mut autosave = Autosave::new(dir.file(), quiet);
         let mut setup = Setup::default();
         for offset in [-1, -2, -3] {
             setup.delay.av_sync_offset_ms = offset;
             autosave.changed(&setup);
         }
+        let last_change = std::time::Instant::now();
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!dir.file().exists(), "not written while changes are still coming");
+        // Judged only if the look came inside the quiet period: a busy CI runner can wake this
+        // thread after it, when the file is rightly there (it failed that way on PR #309's CI).
+        let written = dir.file().exists();
+        if last_change.elapsed() < quiet {
+            assert!(!written, "not written while changes are still coming");
+        }
         // Then written once things are quiet. Poll rather than sleep a fixed time: busy CI
         // machines (GPU tests on the software renderer) can wake the saver thread late.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
