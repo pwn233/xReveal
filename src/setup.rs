@@ -181,9 +181,10 @@ impl Engine {
     pub fn label(self) -> &'static str {
         match self {
             Engine::Ours => "xReveal",
-            Engine::Dlss => "DLSS",
-            Engine::Fsr => "FSR 3",
-            Engine::MetalFx => "MetalFX",
+            // Company and technology, so the chip says who makes it (the person, 2026-12-23).
+            Engine::Dlss => "NVIDIA DLSS",
+            Engine::Fsr => "AMD FSR 3",
+            Engine::MetalFx => "Apple MetalFX",
         }
     }
 }
@@ -768,7 +769,7 @@ mod tests {
         assert_eq!(setup.frame_generation_engine, Engine::Fsr);
         assert_eq!(setup.frame_generation_quality, Quality::Blend);
         // Labels, for the drawer chips and the performance box's quiet line.
-        assert_eq!((Engine::Dlss.label(), Engine::Fsr.label(), Engine::MetalFx.label()), ("DLSS", "FSR 3", "MetalFX"));
+        assert_eq!((Engine::Dlss.label(), Engine::Fsr.label(), Engine::MetalFx.label()), ("NVIDIA DLSS", "AMD FSR 3", "Apple MetalFX"));
         assert_eq!(Quality::OFFERED, &[Quality::Blend, Quality::Flow, Quality::Fine]);
         assert_eq!((Quality::Blend.label(), Quality::Flow.label(), Quality::Fine.label()), ("Blend", "Flow", "Fine motion"));
     }

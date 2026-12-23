@@ -151,7 +151,7 @@ pub struct Reading {
     /// While Frame generation is On and locked (#265): the Game frame rate and the shown rate.
     pub frame_generation: Option<(f64, f64)>,
     /// While it's On (#303): what makes the in-between frames — xReveal's Quality ("Flow") or a
-    /// vendor engine's label ("DLSS") — named on the Verdict and Table picture lines.
+    /// vendor engine's label ("NVIDIA DLSS") — named on the Verdict and Table picture lines.
     pub frame_generation_maker: Option<String>,
 }
 
