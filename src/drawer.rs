@@ -829,7 +829,7 @@ impl SettingsDrawer {
     /// engine; a vendor engine replaces it) and the Target.
     fn frame_generation_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = theme::palette();
-        let focused = nav::focused("Engine") || nav::focused("Quality") || nav::focused("Target") || nav::focused("Custom target");
+        let focused = nav::focused("Engine") || nav::focused("Mode") || nav::focused("Target") || nav::focused("Custom target");
         div()
             .mt_1()
             .pl(px(8.))
@@ -918,12 +918,12 @@ impl SettingsDrawer {
                 }
             }),
         );
-        let note = (fine_hidden && self.model.frame_generation_quality == Quality::Fine).then(|| warn("Fine motion needs a stronger GPU than this one; it's saved for a machine that has one.".into()));
+        let note = (fine_hidden && self.model.frame_generation_quality == Quality::Fine).then(|| warn("The Quality mode needs a stronger GPU than this one; it's saved for a machine that has one.".into()));
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Quality"))
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Mode"))
             .child(which)
             .child(hint(effective.hint()))
             .children(note)

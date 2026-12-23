@@ -238,9 +238,9 @@ impl Quality {
 
     pub fn label(self) -> &'static str {
         match self {
-            Quality::Blend => "Blend",
-            Quality::Flow => "Flow",
-            Quality::Fine => "Fine motion",
+            Quality::Blend => "Performance",
+            Quality::Flow => "Balanced",
+            Quality::Fine => "Quality",
         }
     }
 
@@ -801,7 +801,7 @@ mod tests {
         // Labels, for the drawer chips and the performance box's quiet line.
         assert_eq!((Engine::Dlss.label(), Engine::Fsr.label(), Engine::MetalFx.label()), ("NVIDIA DLSS", "AMD FSR 3", "Apple MetalFX"));
         assert_eq!(Quality::OFFERED, &[Quality::Blend, Quality::Flow, Quality::Fine]);
-        assert_eq!((Quality::Blend.label(), Quality::Flow.label(), Quality::Fine.label()), ("Blend", "Flow", "Fine motion"));
+        assert_eq!((Quality::Blend.label(), Quality::Flow.label(), Quality::Fine.label()), ("Performance", "Balanced", "Quality"));
     }
 
     #[test]

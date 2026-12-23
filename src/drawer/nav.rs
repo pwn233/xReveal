@@ -263,7 +263,7 @@ impl SettingsDrawer {
                         let fine_hidden = self.model.fine_motion == Some(false);
                         let offered: Vec<crate::setup::Quality> = crate::setup::Quality::OFFERED.iter().copied().filter(|q| !fine_hidden || *q != crate::setup::Quality::Fine).collect();
                         let effective = if fine_hidden && self.model.frame_generation_quality == crate::setup::Quality::Fine { crate::setup::Quality::Flow } else { self.model.frame_generation_quality };
-                        rows.push(row("Quality", s, Nav::Choice { len: offered.len(), at: offered.iter().position(|q| *q == effective).unwrap_or(1), pick: |this, i, _, cx| {
+                        rows.push(row("Mode", s, Nav::Choice { len: offered.len(), at: offered.iter().position(|q| *q == effective).unwrap_or(1), pick: |this, i, _, cx| {
                             let fine_hidden = this.model.fine_motion == Some(false);
                             let offered: Vec<crate::setup::Quality> = crate::setup::Quality::OFFERED.iter().copied().filter(|q| !fine_hidden || *q != crate::setup::Quality::Fine).collect();
                             if let Some(q) = offered.get(i) {

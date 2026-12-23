@@ -20,7 +20,7 @@ How often the picture really changes: the rate the game itself draws at. It can 
 _Avoid_: content rate, real fps, source fps
 
 **Frame generation**
-A Display setting that draws in-between frames from the game's own frames, so motion fills the monitor's refresh (a 30 fps game shown at 180 fps on a 180 Hz screen). Off by default. It adds about one game frame of lag, and the sound is delayed to match. It does nothing when the Game frame rate already meets the refresh. Its **Target** is how many pictures a second it shows: Your refresh (the default) or a Custom number such as 60.
+A Display setting that draws in-between frames from the game's own frames, so motion fills the monitor's refresh (a 30 fps game shown at 180 fps on a 180 Hz screen). Off by default. It adds about one game frame of lag, and the sound is delayed to match. It does nothing when the Game frame rate already meets the refresh. Its **Target** is how many pictures a second it shows: Your refresh (the default) or a Custom number such as 60. Its **Engine** is what makes the in-between frames: xReveal's own by default, or a vendor's (Apple MetalFX) where it runs well. With xReveal's engine, its **Mode** sets how much work each frame gets: Performance, Balanced (the default) or Quality, named like DLSS and FSR presets. In code and the rest of the spec they are the methods Blend, Flow and Fine motion.
 _Avoid_: interpolation (alone), motion smoothing, LSFG, frame doubling
 
 **Repeated frame**
