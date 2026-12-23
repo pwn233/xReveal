@@ -87,7 +87,9 @@ pub fn set_borderless(window: raw_window_handle::RawWindowHandle, borderless: bo
 pub fn set_app_icon(window: &gpui_kit::Window, accent: crate::setup::Accent) {
     #[cfg(target_os = "windows")]
     if let Some(raw_window_handle::RawWindowHandle::Win32(win32)) = raw_window(window) {
-        windows::icon::apply(::windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut _), accent);
+        let hwnd = ::windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut _);
+        windows::icon::apply(hwnd, accent);
+        windows::icon::set_relaunch(hwnd, accent);
     }
     #[cfg(target_os = "macos")]
     {
