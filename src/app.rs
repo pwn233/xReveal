@@ -832,7 +832,7 @@ impl XReveal {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
             let engine = self.engine_in_use();
-            let quality = if engine == crate::setup::Engine::Ours { self.store.setup.frame_generation_quality } else { crate::setup::Quality::Flow };
+            let quality = crate::video::framegen::quality_to_run(engine, self.store.setup.frame_generation_quality, self.fine_motion());
             video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target, quality);
             video.set_frame_generation_engine(engine);
             crate::log::info("framegen", &format!("applied: engine {engine:?} quality {quality:?} on {}", self.store.setup.frame_generation));
