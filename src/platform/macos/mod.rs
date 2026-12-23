@@ -112,6 +112,8 @@ pub struct VideoPipeline {
     view: objc2::rc::Retained<objc2_app_kit::NSView>,
     /// Whether this machine's GPU runs the MetalFX engine (ADR 0004's device query).
     metalfx_device: bool,
+    /// What remembered probe answers must have been measured on (#308).
+    probe_machine: String,
 }
 
 impl VideoPipeline {
@@ -134,6 +136,7 @@ impl VideoPipeline {
         // thread renders with.
         let metalfx_device = metalfx::device_ok(&target.device);
         crate::log::info("video", &format!("MetalFX device query: {metalfx_device}"));
+        let probe_machine = render::probe_machine(&target.device);
         let video_thread = {
             let (slot, shared) = (slot.clone(), shared.clone());
             std::thread::Builder::new()
@@ -155,6 +158,7 @@ impl VideoPipeline {
             layer,
             view,
             metalfx_device,
+            probe_machine,
         };
         if show {
             pipeline.show_launch(remembered);
@@ -308,10 +312,32 @@ impl VideoPipeline {
         shared.quality = quality;
     }
 
-    /// Whether this machine can hold Fine motion (§4's probe). macOS doesn't probe yet: `None`
-    /// keeps the chip offered, and the M3's hands-on measurement decides its hiding (#307).
+    /// Whether this machine can hold Fine motion (§4's probe): `None` until the probe ran or its
+    /// remembered answer was put in place, `Some(false)` when it hides Fine.
     pub fn fine_motion(&self) -> Option<bool> {
         lock(&self.shared.framegen).fine_ok
+    }
+
+    /// Puts the probes' remembered answers in place when they were measured on this same machine
+    /// (#308). Call it before Frame generation is first applied: the video thread probes only
+    /// once it's On, so the probes then don't run and the picture that has just started doesn't
+    /// hold while they would.
+    pub fn remember_probes(&self, remembered: &crate::setup::FrameGenProbes) {
+        let used = render::seed_probes(&mut lock(&self.shared.framegen), remembered, &self.probe_machine);
+        let ms = |v: Option<f64>, budget: f64| v.map_or("not measured yet".to_owned(), |ms| format!("{ms:.2} ms a pair (budget {budget})"));
+        if used {
+            let (fine, metalfx) = (ms(remembered.fine_ms, render::FINE_BUDGET_MS), ms(remembered.metalfx_ms, metalfx::METALFX_BUDGET_MS));
+            crate::log::info("framegen", format!("the probes' answers are remembered from an earlier launch: Fine motion {fine}, MetalFX {metalfx}"));
+        } else if !remembered.is_empty() {
+            crate::log::info("framegen", format!("the remembered probe answers were measured on {:?}, not this machine; the probes run again", remembered.machine));
+        }
+    }
+
+    /// The probes' answers to remember for the next launch (#308), once either has one.
+    pub fn probes(&self) -> Option<crate::setup::FrameGenProbes> {
+        let fg = lock(&self.shared.framegen);
+        let probes = crate::setup::FrameGenProbes { machine: self.probe_machine.clone(), fine_ms: fg.fine_ms, metalfx_ms: fg.metalfx_ms };
+        (!probes.is_empty()).then_some(probes)
     }
 
     /// Whether this machine can run the MetalFX engine (ADR 0004): the framework's own device

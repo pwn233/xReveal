@@ -51,6 +51,10 @@ pub struct FrameGenShared {
     /// video thread probed it, `Some(false)` when it can't — the Engine row hides MetalFX and the
     /// session runs xReveal's (the video thread writes it after probing).
     pub metalfx_ok: Option<bool>,
+    /// The probes' answers in ms a pair (#308), measured this launch or remembered from an
+    /// earlier one on the same machine; `None` until known, or when a probe couldn't run.
+    pub fine_ms: Option<f64>,
+    pub metalfx_ms: Option<f64>,
     /// The monitor's refresh rate while it runs, for the Target row's warning (the video thread
     /// writes it; 0 until known).
     pub refresh_hz: f64,

@@ -258,6 +258,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
             None => crate::log::info("framegen", "the Fine-motion probe couldn't run; Fine stays offered"),
         }
         let mut fg = lock(&shared.framegen);
+        fg.fine_ms = fine_ms;
         fg.fine_ok = Some(fine_offered(fine_ms));
         if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
             fg.quality = crate::setup::Quality::Flow;
@@ -281,7 +282,9 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
             if let Some(ms) = ms {
                 crate::log::info("framegen", &format!("the MetalFX probe measured {ms:.2} ms a pair (budget {})", metalfx::METALFX_BUDGET_MS));
             }
-            lock(&shared.framegen).metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
+            let mut fg = lock(&shared.framegen);
+            fg.metalfx_ms = ms;
+            fg.metalfx_ok = Some(ms.is_some_and(|ms| ms <= metalfx::METALFX_BUDGET_MS));
         }
         // The Quality applies live (#303): the next pair is made by the new tier, the lock and
         // the hold untouched. The developer override (`XREVEAL_FG_TIER`) still wins.

@@ -21,6 +21,31 @@ use crate::video::timing::DelaySettings;
 
 pub const VERSION: u32 = 1;
 
+/// What Frame generation's §4 probes measured, remembered between launches (#308). Each probe
+/// runs on the video thread before it takes another frame, so the picture that has just started
+/// holds while they run (on the M3, about 0.13 s for Fine motion and 0.23 s more for MetalFX).
+/// The answers count only on the machine named by `machine`: xReveal's version, the OS build,
+/// the GPU and the Fine block size. An update, a new OS or another GPU runs the probes again.
+/// A probe that couldn't run leaves its answer missing, so it runs again at the next launch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct FrameGenProbes {
+    pub machine: String,
+    /// The Fine-motion pre-pass, median ms a pair at 1080p.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fine_ms: Option<f64>,
+    /// The MetalFX engine, median ms a pair at 1080p.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metalfx_ms: Option<f64>,
+}
+
+impl FrameGenProbes {
+    /// Nothing measured: nothing to save.
+    pub fn is_empty(&self) -> bool {
+        self.fine_ms.is_none() && self.metalfx_ms.is_none()
+    }
+}
+
 /// The single saved set of choices xReveal applies on launch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -74,6 +99,10 @@ pub struct Setup {
     pub frame_generation_engine: Engine,
     /// How xReveal's engine makes them, while Frame generation is On (#298, #302).
     pub frame_generation_quality: Quality,
+    /// What Frame generation's §4 probes measured on this machine, so later launches skip them
+    /// (#308). Missing until a probe has run.
+    #[serde(skip_serializing_if = "FrameGenProbes::is_empty")]
+    pub frame_generation_probes: FrameGenProbes,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -103,6 +132,7 @@ impl Default for Setup {
             frame_generation_target: None,
             frame_generation_engine: Engine::Ours,
             frame_generation_quality: Quality::Flow,
+            frame_generation_probes: FrameGenProbes::default(),
             updates: crate::update::Updates::default(),
         }
     }
@@ -840,6 +870,19 @@ mod tests {
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("frame-generation = true"), "{text}");
         assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
+    }
+
+    #[test]
+    fn probe_answers_are_saved_only_once_measured() {
+        let text = toml::to_string(&Setup::default()).unwrap();
+        assert!(!text.contains("frame-generation-probes"), "nothing measured, nothing saved: {text}");
+        let dir = TempDir::new("frame-generation-probes");
+        let probes = FrameGenProbes { machine: "xReveal 0.3.0 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8".into(), fine_ms: Some(2.8), metalfx_ms: None };
+        let measured = Setup { frame_generation_probes: probes, ..Setup::default() };
+        save(&dir.file(), &measured).unwrap();
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("[frame-generation-probes]") && text.contains("fine-ms = 2.8") && !text.contains("metalfx-ms"), "{text}");
+        assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(measured)));
     }
 
     #[test]

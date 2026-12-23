@@ -51,6 +51,35 @@ const YUY2: u32 = u32::from_be_bytes(*b"yuvs");
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
+/// The Fine-motion budget (§4), for the remembered answers' log line.
+pub(super) const FINE_BUDGET_MS: f64 = framegen::FINE_BUDGET_MS;
+
+/// What the remembered probe answers are keyed by (#308): xReveal's version, the OS build, the
+/// GPU and the Fine block size (a developer override changes what the Fine probe costs).
+pub(super) fn probe_machine(device: &ProtocolObject<dyn MTLDevice>) -> String {
+    let block = framegen::fine_block();
+    format!("xReveal {} · {} · {} · Fine {block}×{block}", crate::whats_new::VERSION, super::crash::os_version(), device.name())
+}
+
+/// Puts remembered probe answers in place when they were measured on this same machine, before
+/// Frame generation first starts (#308): the probes then don't run, so the picture that has just
+/// started doesn't hold while they do. The same rules as the probes' own answers decide. Returns
+/// whether they were used.
+pub(super) fn seed_probes(fg: &mut crate::video::FrameGenShared, remembered: &crate::setup::FrameGenProbes, machine: &str) -> bool {
+    if remembered.machine != machine || remembered.is_empty() {
+        return false;
+    }
+    if let Some(ms) = remembered.fine_ms {
+        fg.fine_ms = Some(ms);
+        fg.fine_ok = Some(framegen::fine_offered(Some(ms)));
+    }
+    if let Some(ms) = remembered.metalfx_ms {
+        fg.metalfx_ms = Some(ms);
+        fg.metalfx_ok = Some(ms <= super::metalfx::METALFX_BUDGET_MS);
+    }
+    true
+}
+
 /// Runs until the slot is closed. While Frame generation is On it runs [`generate::run`], and
 /// today's frame-driven loop otherwise.
 pub fn run(target: RenderTarget, slot: &FrameSlot<PixelBuffer>, shared: Arc<VideoShared>) {
@@ -403,6 +432,35 @@ fn with_luma<R>(image: &CVPixelBuffer, (width, height): (usize, usize), step: us
     });
     unsafe { CVPixelBufferUnlockBaseAddress(image, read_only) };
     result
+}
+
+#[cfg(test)]
+mod probe_seed_tests {
+    use super::*;
+    use crate::setup::FrameGenProbes;
+
+    const HERE: &str = "xReveal 0.3.0 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8";
+
+    #[test]
+    fn remembered_answers_count_only_on_the_same_machine() {
+        let remembered = FrameGenProbes { machine: HERE.into(), fine_ms: Some(2.8), metalfx_ms: Some(4.8) };
+        let mut fg = crate::video::FrameGenShared::default();
+        assert!(!seed_probes(&mut fg, &remembered, "xReveal 0.3.1 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8"), "an update probes again");
+        assert_eq!((fg.fine_ok, fg.metalfx_ok, fg.fine_ms), (None, None, None));
+        assert!(seed_probes(&mut fg, &remembered, HERE));
+        assert_eq!((fg.fine_ok, fg.metalfx_ok), (Some(false), Some(false)), "both over the 2.5 ms budget");
+        assert_eq!((fg.fine_ms, fg.metalfx_ms), (Some(2.8), Some(4.8)));
+    }
+
+    #[test]
+    fn a_missing_answer_leaves_its_probe_to_run() {
+        let remembered = FrameGenProbes { machine: HERE.into(), fine_ms: Some(1.9), metalfx_ms: None };
+        let mut fg = crate::video::FrameGenShared::default();
+        assert!(seed_probes(&mut fg, &remembered, HERE));
+        assert_eq!(fg.fine_ok, Some(true));
+        assert_eq!(fg.metalfx_ok, None, "MetalFX not measured yet: its probe runs when it's asked for");
+        assert!(!seed_probes(&mut fg, &FrameGenProbes { machine: HERE.into(), ..Default::default() }, HERE));
+    }
 }
 
 #[cfg(test)]

@@ -271,6 +271,10 @@ impl XReveal {
             let remembered = store.setup.source.clone();
             match VideoPipeline::start(window, remembered.as_ref().map(|s| (s, store.setup.video_format)), camera_ready && remembered_input) {
                 Ok(video) => {
+                    // Before Frame generation is first applied (#308): remembered answers keep
+                    // the probes from running, and the new picture from holding while they would.
+                    #[cfg(target_os = "macos")]
+                    video.remember_probes(&store.setup.frame_generation_probes);
                     let status = video.description().to_owned();
                     (Some(video), status)
                 }
@@ -895,6 +899,13 @@ impl XReveal {
             // A remembered vendor engine picks up here if the probe came back good; if not,
             // this re-applies xReveal's (the fallback) with the reason now known.
             self.apply_frame_generation();
+        }
+        // A probe that measured this launch is remembered for the next (#308).
+        #[cfg(target_os = "macos")]
+        if let Some(probes) = self.video.as_ref().and_then(|v| v.probes())
+            && probes != self.store.setup.frame_generation_probes
+        {
+            self.store.update(|s| s.frame_generation_probes = probes);
         }
         let metalfx_ok = self.video.as_ref().and_then(|v| v.metalfx_ok());
         let metalfx_landed = metalfx_ok.is_some() && self.metalfx_seen.is_none();
