@@ -95,9 +95,7 @@ fn probe_fine(r: &Renderer, shaders: &Shaders) -> Option<f64> {
     let (w, h) = (1920u32, 1080u32);
     let sized = Sized::new(&r.device, w, h, Tier::Fine).ok()?;
     let planes = Planes::new(&r.device, Layout::Nv12, w, h).ok()?;
-    // Content the search can chew on; its cost doesn't depend on what it finds.
-    let luma = (0..h as usize).map(|row| (row * 7 % 235) as u8).collect::<Vec<_>>();
-    let chroma = vec![128u8; (w * h / 2) as usize];
+    let (luma, chroma) = probe_frame(w as usize, h as usize);
     super::write_rows(&r.context, &planes.textures[0], &luma, w as usize, w as usize, h as usize).ok()?;
     super::write_rows(&r.context, &planes.textures[1], &chroma, w as usize, w as usize, (h / 2) as usize).ok()?;
     let info = FrameInfo { width: w, height: h, layout: Layout::Nv12, os_squeezed: false };
@@ -135,6 +133,21 @@ fn probe_fine(r: &Renderer, shaders: &Shaders) -> Option<f64> {
     }
     times.sort_by(|a, b| a.total_cmp(b));
     Some(times[times.len() / 2])
+}
+
+/// The probe's NV12 frame: full planes (a luma byte per pixel, interleaved chroma for half the
+/// rows), with content the search can chew on — its cost doesn't depend on what it finds. The
+/// luma plane was once built one byte per *row*, which `write_rows` rightly refused, so the
+/// probe never ran on Windows and (with the old `None` rule) hid Fine everywhere.
+fn probe_frame(w: usize, h: usize) -> (Vec<u8>, Vec<u8>) {
+    let luma = (0..w * h).map(|i| ((i % w) * 3 + (i / w) * 7) % 235).map(|v| v as u8).collect();
+    (luma, vec![128u8; w * h / 2])
+}
+
+/// Whether the probe's answer keeps Fine offered: within budget, or no answer at all — a probe
+/// that couldn't run says nothing about the machine, so it never hides Fine (as documented).
+fn fine_offered(fine_ms: Option<f64>) -> bool {
+    fine_ms.is_none_or(|ms| ms <= FINE_BUDGET_MS)
 }
 
 /// The pre-pass's compute shaders and the video pass's blend mode, compiled once.
@@ -410,8 +423,13 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
     // and a session that asked for it uses Flow.
     if lock(&shared.framegen).fine_ok.is_none() {
         let fine_ms = probe_fine(r, shaders);
+        // Logged like macOS's (generate.rs): without it nothing says whether Fine was hidden.
+        match fine_ms {
+            Some(ms) => crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
+            None => crate::log::info("framegen", "the Fine-motion probe couldn't run; Fine stays offered"),
+        }
         let mut fg = lock(&shared.framegen);
-        fg.fine_ok = Some(fine_ms.is_some_and(|ms| ms <= FINE_BUDGET_MS));
+        fg.fine_ok = Some(fine_offered(fine_ms));
         if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
             fg.quality = crate::setup::Quality::Flow;
         }
@@ -1276,5 +1294,27 @@ mod gpu_tests {
                 eprintln!("blend {tier:?} into {out_w}x{out_h} ({name}): GPU {median:.2} ms median of 120, slowest {slowest:.2}{note}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn the_probe_frame_fills_both_planes_write_rows_needs() {
+        let (w, h) = (1920, 1080);
+        let (luma, chroma) = probe_frame(w, h);
+        // write_rows reads (rows - 1) × pitch + row_bytes bytes per plane.
+        assert!(luma.len() >= (h - 1) * w + w, "luma {} bytes", luma.len());
+        assert!(chroma.len() >= (h / 2 - 1) * w + w, "chroma {} bytes", chroma.len());
+        assert!(luma.iter().any(|&v| v != luma[0]), "content to search, not a flat plane");
+    }
+
+    #[test]
+    fn a_probe_that_could_not_run_keeps_fine_offered() {
+        assert!(fine_offered(None), "no answer says nothing about the machine");
+        assert!(fine_offered(Some(FINE_BUDGET_MS)));
+        assert!(!fine_offered(Some(FINE_BUDGET_MS + 0.01)));
     }
 }
