@@ -830,11 +830,6 @@ impl SettingsDrawer {
     fn frame_generation_options(&self, cx: &mut Context<Self>) -> AnyElement {
         let pal = theme::palette();
         let focused = nav::focused("Engine") || nav::focused("Quality") || nav::focused("Target") || nav::focused("Custom target");
-        // A remembered engine this machine can't run fell back to xReveal's for the session
-        // (the hiding rule took its row): say so, and why, right under the setting.
-        let saved = self.model.frame_generation_engine;
-        let fell_back = saved != Engine::Ours && !self.model.engine_offered.iter().any(|e| *e == saved);
-        let fallback = fell_back.then(|| warn(self.model.fsr_unavailable.unwrap_or("That engine doesn't run on this machine; xReveal's is running instead.").into()));
         div()
             .mt_1()
             .pl(px(8.))
@@ -843,7 +838,6 @@ impl SettingsDrawer {
             .flex()
             .flex_col()
             .gap_2()
-            .children(fallback)
             .child(self.frame_generation_engine(cx))
             .child(self.frame_generation_quality(cx))
             .child(self.frame_generation_target(cx))
@@ -855,10 +849,13 @@ impl SettingsDrawer {
     /// A saved engine this machine can't run is greyed, keeps its key, and xReveal's runs for
     /// the session.
     fn frame_generation_engine(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.model.engine_offered.len() <= 1 {
+        let saved = self.model.frame_generation_engine;
+        let saved_unrunnable = saved != Engine::Ours && !self.model.engine_offered.contains(&saved);
+        // One runnable engine and nothing remembered beyond it: no row (§2.3). A remembered
+        // engine this machine can't run keeps the row, so the person sees it greyed and why.
+        if self.model.engine_offered.len() <= 1 && !saved_unrunnable {
             return div().into_any_element();
         }
-        let saved = self.model.frame_generation_engine;
         let effective = self.model.engine_offered.iter().find(|e| **e == saved).copied().unwrap_or(Engine::Ours);
         let names: Vec<&str> = self.model.engine_offered.iter().map(|e| e.label()).collect();
         let which = chips(
@@ -871,15 +868,17 @@ impl SettingsDrawer {
                 }
             }),
         );
-        // The saved engine this machine can't run: xReveal's runs instead, and the row says why.
-        let note = (saved != Engine::Ours && saved != effective)
-            .then(|| warn(self.model.fsr_unavailable.unwrap_or("That engine doesn't run on this machine.").into()));
+        // The saved engine this machine can't run: greyed beside the chips, xReveal's runs
+        // instead, and the line says why in that engine's own words.
+        let pal = theme::palette();
+        let greyed = saved_unrunnable.then(|| div().text_xs().text_color(pal.muted).line_through().child(saved.label()));
+        let note = saved_unrunnable.then(|| warn(unrunnable_reason(saved, self.model.fsr_unavailable).into()));
         div()
             .flex()
             .flex_col()
             .gap_2()
             .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Engine"))
-            .child(which)
+            .child(div().flex().flex_wrap().items_center().gap_2().child(which).children(greyed))
             .children(note)
             .into_any_element()
     }
@@ -1565,6 +1564,19 @@ fn hint(text: &'static str) -> Div {
     div().w_full().text_xs().line_height(px(16.)).text_color(pal.muted).child(text)
 }
 
+/// Why a remembered engine doesn't run here, in that engine's own words (§2.3): FSR 3's comes
+/// from its probe; DLSS's and MetalFX's are what the machine lacks. xReveal's always runs.
+fn unrunnable_reason(engine: Engine, fsr_probe_reason: Option<&'static str>) -> String {
+    let why = match engine {
+        Engine::Ours => return String::new(),
+        Engine::Dlss => "NVIDIA DLSS needs an RTX 40 or 50.",
+        Engine::Fsr => fsr_probe_reason.unwrap_or("AMD FSR 3 doesn't run on this machine."),
+        Engine::MetalFx if cfg!(target_os = "macos") => "Apple MetalFX can't hold this Mac's refresh.",
+        Engine::MetalFx => "Apple MetalFX runs only on a Mac.",
+    };
+    format!("{why} xReveal's engine is running instead.")
+}
+
 fn warn(text: String) -> Div {
     let pal = theme::palette();
     div().text_xs().font_family(mono_family()).text_color(pal.warn).child(text)
@@ -1885,6 +1897,18 @@ fn quiet_button(id: &'static str, icon: IconName, label: &'static str) -> Statef
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remembered_engine_says_why_in_its_own_words() {
+        use super::{Engine, unrunnable_reason};
+        let fsr_probe = Some("FSR 3's frame generation doesn't run on this machine.");
+        // The old note used FSR 3's probe reason for every engine, so a remembered DLSS read as FSR.
+        assert_eq!(unrunnable_reason(Engine::Dlss, fsr_probe), "NVIDIA DLSS needs an RTX 40 or 50. xReveal's engine is running instead.");
+        assert!(unrunnable_reason(Engine::Fsr, fsr_probe).starts_with("FSR 3's frame generation doesn't run"));
+        assert!(unrunnable_reason(Engine::Fsr, None).starts_with("AMD FSR 3 doesn't run"));
+        assert!(unrunnable_reason(Engine::MetalFx, None).contains("Apple MetalFX"));
+        assert_eq!(unrunnable_reason(Engine::Ours, fsr_probe), "");
+    }
+
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
     use super::{DelaySettings, SLIDE_IN, SLIDE_OUT, Slide, TargetRatio, VideoFormat, input_label, input_lag_warning, preset_label, readout, typed_target};
     use std::time::Duration;
