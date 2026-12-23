@@ -23,7 +23,7 @@ use windows_core::Interface;
 /// FFX_FRAMEGENERATION_VERSION (4.0.1): the API this file's layouts were transcribed from. The
 /// version descriptor built from it crashes the shipped 3.1.6 provider (bisected live, see the
 /// create chain below) — kept for when a 4.x runtime is staged.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::identity_op)] // spelled major | minor | patch, minor 0 included
 const FG_VERSION: u32 = (4 << 22) | (0 << 12) | 1;
 
 const DLL: &str = "amd_fidelityfx_loader_dx12.dll";
@@ -64,11 +64,10 @@ fn probe() -> Result<(), &'static str> {
         // Under the unit-test harness a child would be a fork of the test runner, so the
         // honest answer is a cached "unknown": the hardware tests probe for real.
         #[cfg(test)]
-        {
-            return Err("FSR 3's availability isn't probed under the test harness.");
-        }
+        let answer = Err("FSR 3's availability isn't probed under the test harness.");
         #[cfg(not(test))]
-        subprocess_probe()
+        let answer = subprocess_probe();
+        answer
     })
 }
 
@@ -116,8 +115,8 @@ fn subprocess_probe() -> Result<(), &'static str> {
 pub fn self_probe_exit_code() -> i32 {
     match probe_once() {
         Ok(()) => 0,
-        Err(reason) if reason == "The FSR 3 runtime isn't installed." => 3,
-        Err(reason) if reason == "This machine can't run FSR 3's D3D12 runtime." => 4,
+        Err("The FSR 3 runtime isn't installed.") => 3,
+        Err("This machine can't run FSR 3's D3D12 runtime.") => 4,
         Err(_) => 5,
     }
 }
@@ -463,7 +462,7 @@ impl Fsr {
     pub fn new(width: u32, height: u32) -> Result<Self, &'static str> {
         let api = Api::load()?;
         let device = d3d12_device().map_err(|_| "This machine can't run FSR 3's D3D12 runtime.")?;
-        let device_raw = device.as_raw() as *mut c_void;
+        let device_raw = device.as_raw();
 
         // The DLL carries more than one frame-generation provider (FSR 3's own and a vendor ML
         // one that needs newer hardware). Query what this device can run — a two-step query, per
@@ -736,7 +735,7 @@ mod tests {
         unsafe { AddVectoredExceptionHandler(1, Some(fault_logger)) };
         let api = Api::load().expect("the FSR 3 runtime loads");
         let device = d3d12_device().expect("a D3D12 device");
-        let device_raw = device.as_raw() as *mut c_void;
+        let device_raw = device.as_raw();
         let queue: ID3D12CommandQueue = unsafe {
             // Type defaults to DIRECT (0): game frames render here, the provider interpolates.
             device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default())
@@ -791,11 +790,13 @@ mod tests {
         let mut override_version = unsafe { std::mem::zeroed::<FfxOverrideVersion>() };
         override_version.header.kind = DESC_TYPE_OVERRIDE_VERSION;
         override_version.version_id = version_id;
+        // Linked before `create` takes its pointer to `version`: a write after that is one rustc
+        // can't see read, and CI's -D warnings refuses it.
+        version.header.next = &mut override_version as *mut _ as *mut FfxApiHeader;
         let mut wrapped: *mut c_void = std::ptr::null_mut();
         let mut create = unsafe { std::mem::zeroed::<FfxCreateContextDescFrameGenerationSwapChainForHwnd>() };
         create.header.kind = CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_FOR_HWND;
         create.header.next = &mut version as *mut _ as *mut FfxApiHeader;
-        version.header.next = &mut override_version as *mut _ as *mut FfxApiHeader;
         create.swapchain = &mut wrapped;
         create.hwnd = hwnd;
         create.desc = &desc as *const _ as *mut windows::Win32::Graphics::Dxgi::DXGI_SWAP_CHAIN_DESC1;
@@ -883,9 +884,9 @@ mod tests {
         );
         // Access-violation detail: [0] = 0 read / 1 write / 8 DEP-execute, [1] = the accessed
         // (or, for DEP, the target) address. Distinguishes a bad load from a null call.
-        let info0 = *record.ExceptionInformation.get(0).unwrap_or(&0);
+        let info0 = *record.ExceptionInformation.first().unwrap_or(&0);
         let info1 = *record.ExceptionInformation.get(1).unwrap_or(&0);
-        eprintln!("fsr: av kind {info0} accessed {:#x}", info1 as usize);
+        eprintln!("fsr: av kind {info0} accessed {info1:#x}");
         // The handler runs on the faulting thread: frames past the exception dispatcher are the
         // provider's own call chain — the artifact for the upstream conversation.
         let mut frames = [std::ptr::null_mut::<c_void>(); 24];

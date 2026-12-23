@@ -254,7 +254,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
     if lock(&shared.framegen).fine_ok.is_none() {
         let fine_ms = probe_fine(&r.target.device, &r.pass.queue, shaders);
         match fine_ms {
-            Some(ms) => crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
+            Some(ms) => crate::log::info("framegen", format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
             None => crate::log::info("framegen", "the Fine-motion probe couldn't run; Fine stays offered"),
         }
         let mut fg = lock(&shared.framegen);
@@ -280,7 +280,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         if lock(&shared.framegen).engine == Engine::MetalFx && lock(&shared.framegen).metalfx_ok.is_none() {
             let ms = metalfx::probe(&r.target.device, &r.pass.queue);
             if let Some(ms) = ms {
-                crate::log::info("framegen", &format!("the MetalFX probe measured {ms:.2} ms a pair (budget {})", metalfx::METALFX_BUDGET_MS));
+                crate::log::info("framegen", format!("the MetalFX probe measured {ms:.2} ms a pair (budget {})", metalfx::METALFX_BUDGET_MS));
             }
             let mut fg = lock(&shared.framegen);
             fg.metalfx_ms = ms;
@@ -292,12 +292,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
         if tier != g.tier {
             g.set_quality(tier);
         }
-        g.record_completed(&shared);
+        g.record_completed(shared);
         // The Engine applies live too (ADR 0004): generation pauses a pair, the new engine
         // starts at the next pair, the lock and the hold untouched.
         let engine = lock(&shared.framegen).engine;
         if engine != g.engine {
-            crate::log::info("framegen", &format!("the video thread switches engine to {engine:?}"));
+            crate::log::info("framegen", format!("the video thread switches engine to {engine:?}"));
             g.set_engine(engine);
         }
         if screen_hz > 0.0 {
@@ -385,8 +385,7 @@ impl<'s> Generator<'s> {
     /// the full picture).
     fn identity_plan(info: FrameInfo) -> Plan {
         let (w, h) = (info.width as f64, info.height as f64);
-        let mut settings = PictureSettings::default();
-        settings.target_ratio = picture::TargetRatio(w / h);
+        let settings = PictureSettings { target_ratio: picture::TargetRatio(w / h), ..Default::default() };
         picture::plan(info, &settings, (w, h))
     }
 

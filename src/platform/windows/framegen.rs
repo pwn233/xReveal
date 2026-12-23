@@ -103,7 +103,7 @@ fn probe_fine(r: &Renderer, shaders: &Shaders) -> Option<f64> {
     let query_desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
     let mut query: Option<ID3D11Query> = None;
     unsafe { r.device.CreateQuery(&query_desc, Some(&mut query)) }.ok()?;
-    let Some(query) = query else { return None };
+    let query = query?;
 
     // Eight pairs warm the shaders up untimed; the median of the next 24 is the machine's number.
     let mut times = Vec::with_capacity(24);
@@ -425,7 +425,7 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<Frame>, shared: &Arc<VideoS
         let fine_ms = probe_fine(r, shaders);
         // Logged like macOS's (generate.rs): without it nothing says whether Fine was hidden.
         match fine_ms {
-            Some(ms) => crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
+            Some(ms) => crate::log::info("framegen", format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
             None => crate::log::info("framegen", "the Fine-motion probe couldn't run; Fine stays offered"),
         }
         let mut fg = lock(&shared.framegen);
@@ -954,10 +954,6 @@ mod gpu_tests {
         let rows = 40..104usize;
         let n = rows.len() * W as usize;
         rows.flat_map(|row| (0..W as usize).map(move |col| row * W as usize + col)).map(|i| (a[i] - b[i]).abs()).sum::<f32>() / n as f32
-    }
-
-    fn setup() -> (ID3D11Device, ID3D11DeviceContext, Shaders, VideoPass, FrameInfo, Plan, Sized) {
-        setup_tier(Tier::Flow)
     }
 
     fn setup_tier(tier: Tier) -> (ID3D11Device, ID3D11DeviceContext, Shaders, VideoPass, FrameInfo, Plan, Sized) {

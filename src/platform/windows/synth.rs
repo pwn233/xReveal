@@ -85,10 +85,10 @@ impl SynthCapture {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut thread) = self.thread.lock() {
-            if let Some(thread) = thread.take() {
-                let _ = thread.join();
-            }
+        if let Ok(mut thread) = self.thread.lock()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
         }
     }
 }

@@ -49,11 +49,15 @@ pub struct FrameGenShared {
     pub fine_ok: Option<bool>,
     /// Whether this machine can hold the MetalFX engine (§4's probe, ADR 0004): `None` until the
     /// video thread probed it, `Some(false)` when it can't — the Engine row hides MetalFX and the
-    /// session runs xReveal's (the video thread writes it after probing).
+    /// session runs xReveal's (the video thread writes it after probing). macOS only.
+    #[cfg(target_os = "macos")]
     pub metalfx_ok: Option<bool>,
     /// The probes' answers in ms a pair (#308), measured this launch or remembered from an
     /// earlier one on the same machine; `None` until known, or when a probe couldn't run.
+    /// macOS only: Windows doesn't remember its probe.
+    #[cfg(target_os = "macos")]
     pub fine_ms: Option<f64>,
+    #[cfg(target_os = "macos")]
     pub metalfx_ms: Option<f64>,
     /// The monitor's refresh rate while it runs, for the Target row's warning (the video thread
     /// writes it; 0 until known).

@@ -30,7 +30,7 @@ pub fn render_content(n: u64, fps: f64, out: &mut [u8]) {
     match t {
         // 0-4 s: warm-up, a static vertical gradient.
         t if t < 4.0 => {
-            for (row, row_bytes) in y.chunks_exact_mut(WIDTH).enumerate() {
+            for (row, row_bytes) in y.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
                 row_bytes.fill((16 + (row * 219 / HEIGHT) as i32) as u8);
             }
             uv.fill(128);
@@ -106,7 +106,7 @@ fn grating_pan(y: &mut [u8], uv: &mut [u8], d: f64) {
             + 34.0 * (std::f32::consts::TAU * x / 97.0).sin()
             + (((x as i64 / 640).rem_euclid(3) == 0) as i32 as f32) * 18.0 * (std::f32::consts::TAU * x / 7.0).sin();
     }
-    for (row, row_bytes) in y.chunks_exact_mut(WIDTH).enumerate() {
+    for (row, row_bytes) in y.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
         let s = (std::f32::consts::TAU * row as f32 / 131.0).sin() * 0.25 + 0.75; // y shading
         for (col, b) in row_bytes.iter_mut().enumerate() {
             *b = clamp_luma(112.0 + cx[col] * s);
@@ -118,7 +118,7 @@ fn grating_pan(y: &mut [u8], uv: &mut [u8], d: f64) {
 /// The tall strip scrolled vertically: vertical gratings plus a 2 px checkerboard patch.
 fn grating_scroll(y: &mut [u8], uv: &mut [u8], d: f64) {
     let off = triangle(d, 1440.0);
-    for (row, row_bytes) in y.chunks_exact_mut(WIDTH).enumerate() {
+    for (row, row_bytes) in y.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
         let sy = row as f64 + off;
         let base = 118.0 + 40.0 * (std::f64::consts::TAU * sy / 23.0).sin();
         let fine = 26.0 * (std::f64::consts::TAU * sy / 61.0).sin();
@@ -143,7 +143,7 @@ fn grating_pan_reverse(y: &mut [u8], uv: &mut [u8], d: f64) {
         *c = 46.0 * (std::f32::consts::TAU * x / 16.0).sin()
             + (((x as i64 / 640).rem_euclid(3) == 0) as i32 as f32) * 18.0 * (std::f32::consts::TAU * x / 7.0).sin();
     }
-    for (row, row_bytes) in y.chunks_exact_mut(WIDTH).enumerate() {
+    for (row, row_bytes) in y.as_chunks_mut::<WIDTH>().0.iter_mut().enumerate() {
         let s = (std::f32::consts::TAU * row as f32 / 131.0).sin() * 0.25 + 0.75;
         for (col, b) in row_bytes.iter_mut().enumerate() {
             *b = clamp_luma(112.0 + cx[col] * s);

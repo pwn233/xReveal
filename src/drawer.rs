@@ -872,7 +872,7 @@ impl SettingsDrawer {
         // instead, and the line says why in that engine's own words.
         let pal = theme::palette();
         let greyed = saved_unrunnable.then(|| div().text_xs().text_color(pal.muted).line_through().child(saved.label()));
-        let note = saved_unrunnable.then(|| warn(unrunnable_reason(saved, self.model.fsr_unavailable).into()));
+        let note = saved_unrunnable.then(|| warn(unrunnable_reason(saved, self.model.fsr_unavailable)));
         div()
             .flex()
             .flex_col()
@@ -897,7 +897,7 @@ impl SettingsDrawer {
     fn frame_generation_quality(&self, cx: &mut Context<Self>) -> AnyElement {
         // A vendor engine replaces Quality entirely; a saved-but-unrunnable one falls back to
         // xReveal's, which has a Quality again.
-        let engine_runs = self.model.engine_offered.iter().any(|e| *e == self.model.frame_generation_engine);
+        let engine_runs = self.model.engine_offered.contains(&self.model.frame_generation_engine);
         if self.model.frame_generation_engine != Engine::Ours && engine_runs {
             return div().into_any_element();
         }

@@ -61,10 +61,10 @@ fn make_pixel_buffer(bytes: &[u8]) -> Option<CFRetained<CVPixelBuffer>> {
             CVPixelBufferUnlockBaseAddress(&buffer, LOCK);
             return None;
         }
-        for (row, src) in y.chunks_exact(WIDTH).enumerate() {
+        for (row, src) in y.as_chunks::<WIDTH>().0.iter().enumerate() {
             std::ptr::copy_nonoverlapping(src.as_ptr(), y_row.add(row * y_stride), WIDTH);
         }
-        for (row, src) in uv.chunks_exact(WIDTH).enumerate() {
+        for (row, src) in uv.as_chunks::<WIDTH>().0.iter().enumerate() {
             std::ptr::copy_nonoverlapping(src.as_ptr(), uv_row.add(row * uv_stride), WIDTH);
         }
         CVPixelBufferUnlockBaseAddress(&buffer, LOCK);
@@ -126,10 +126,10 @@ impl SynthCapture {
 
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(mut thread) = self.thread.lock() {
-            if let Some(thread) = thread.take() {
-                let _ = thread.join();
-            }
+        if let Ok(mut thread) = self.thread.lock()
+            && let Some(thread) = thread.take()
+        {
+            let _ = thread.join();
         }
     }
 }
