@@ -14,7 +14,6 @@ futures = "0.3"
 # GPUI Kit: GPUI + gpui-component + default assets behind one dependency.
 # https://gpui-kit.com
 gpui-kit = "0.11.0"
-objc2-metal-fx = { version = "0.3.2", features = ["MTLFXFrameInterpolator", "MTLFXDefines", "alloc"] }
 raw-window-handle = "0.6"
 rubato = "5"
 serde = { version = "1.0.229", features = ["derive"] }
@@ -46,6 +45,9 @@ objc2-core-media-io = { version = "0.3", default-features = false, features = ["
 objc2-core-video = { version = "0.3", features = ["objc2-metal", "objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["block2", "objc2-io-surface"] }
+# The MetalFX vendor engine's interpolator (ADR 0004, b73f61b) — Apple-only, so it must
+# not sit in the common table: objc2 refuses to compile off macOS and breaks Windows.
+objc2-metal-fx = { version = "0.3.2", features = ["MTLFXFrameInterpolator", "MTLFXDefines", "alloc"] }
 # The capture buffers' IOSurfaces, wrapped as Metal textures once per buffer (#118).
 objc2-io-surface = "0.3"
 # Metal's "presented" callback (the frame's on-screen time) is an Objective-C block.
