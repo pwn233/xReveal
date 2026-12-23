@@ -87,7 +87,9 @@ pub fn set_borderless(window: raw_window_handle::RawWindowHandle, borderless: bo
 pub fn set_app_icon(window: &gpui_kit::Window, accent: crate::setup::Accent) {
     #[cfg(target_os = "windows")]
     if let Some(raw_window_handle::RawWindowHandle::Win32(win32)) = raw_window(window) {
-        windows::icon::apply(::windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut _), accent);
+        let hwnd = ::windows::Win32::Foundation::HWND(win32.hwnd.get() as *mut _);
+        windows::icon::apply(hwnd, accent);
+        windows::icon::set_relaunch(hwnd, accent);
     }
     #[cfg(target_os = "macos")]
     {
@@ -321,4 +323,34 @@ pub fn frame_generation_supported() -> bool {
     return macos::frame_generation_supported();
     #[cfg(not(target_os = "macos"))]
     true
+}
+
+/// Whether xReveal can run AMD FSR 3 as an engine. Not yet: Windows runs no vendor engine (the
+/// D3D11↔D3D12 bridge is parked, `windows/framegen.rs`), so FSR 3 is never offered or chosen,
+/// and its probe doesn't start, even where AMD's runtime would create a context. A remembered
+/// FSR 3 shows greyed with that reason. Turning this on is the switch once the engine lands.
+pub const FSR_ENGINE_RUNS: bool = false;
+
+/// What the FSR 3 probe has said so far (#307). `Pending` until the handshake child lands its
+/// answer — the drawer renders with xReveal's engine alone and re-renders when it resolves,
+/// rather than blocking the UI thread on a process spawn.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FsrProbe {
+    Pending,
+    Available,
+    Unavailable(&'static str),
+}
+
+pub fn fsr_probe() -> FsrProbe {
+    #[cfg(target_os = "windows")]
+    return windows::fsr::probe_state();
+    #[cfg(not(target_os = "windows"))]
+    FsrProbe::Unavailable("FSR 3 is Windows-only.")
+}
+
+/// Starts the probe if it hasn't started: a background thread, off the UI. Idempotent and
+/// cheap to call again; the first heartbeat with a live source kicks it (#307).
+pub fn fsr_probe_start() {
+    #[cfg(target_os = "windows")]
+    windows::fsr::warm();
 }

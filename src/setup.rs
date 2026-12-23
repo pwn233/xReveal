@@ -21,6 +21,31 @@ use crate::video::timing::DelaySettings;
 
 pub const VERSION: u32 = 1;
 
+/// What Frame generation's §4 probes measured, remembered between launches (#308). Each probe
+/// runs on the video thread before it takes another frame, so the picture that has just started
+/// holds while they run (on the M3, about 0.13 s for Fine motion and 0.23 s more for MetalFX).
+/// The answers count only on the machine named by `machine`: xReveal's version, the OS build,
+/// the GPU and the Fine block size. An update, a new OS or another GPU runs the probes again.
+/// A probe that couldn't run leaves its answer missing, so it runs again at the next launch.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "kebab-case")]
+pub struct FrameGenProbes {
+    pub machine: String,
+    /// The Fine-motion pre-pass, median ms a pair at 1080p.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fine_ms: Option<f64>,
+    /// The MetalFX engine, median ms a pair at 1080p.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metalfx_ms: Option<f64>,
+}
+
+impl FrameGenProbes {
+    /// Nothing measured: nothing to save.
+    pub fn is_empty(&self) -> bool {
+        self.fine_ms.is_none() && self.metalfx_ms.is_none()
+    }
+}
+
 /// The single saved set of choices xReveal applies on launch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "kebab-case")]
@@ -69,6 +94,15 @@ pub struct Setup {
     /// Missing means the refresh.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub frame_generation_target: Option<u32>,
+    /// Frame generation's engine (#303): whose shaders make the in-between frames. xReveal's own
+    /// shaders everywhere by default; a vendor's only where the hardware exists (ADR 0004).
+    pub frame_generation_engine: Engine,
+    /// How xReveal's engine makes them, while Frame generation is On (#298, #302).
+    pub frame_generation_quality: Quality,
+    /// What Frame generation's §4 probes measured on this machine, so later launches skip them
+    /// (#308). Missing until a probe has run.
+    #[serde(skip_serializing_if = "FrameGenProbes::is_empty")]
+    pub frame_generation_probes: FrameGenProbes,
     /// Update available (#145): the switch, when GitHub last answered, and the latest release.
     pub updates: crate::update::Updates,
 }
@@ -96,6 +130,9 @@ impl Default for Setup {
             stay_awake: false,
             frame_generation: false,
             frame_generation_target: None,
+            frame_generation_engine: Engine::Ours,
+            frame_generation_quality: Quality::Flow,
+            frame_generation_probes: FrameGenProbes::default(),
             updates: crate::update::Updates::default(),
         }
     }
@@ -148,6 +185,71 @@ impl WindowMode {
             WindowMode::Windowed => "Windowed",
             WindowMode::Borderless => "Borderless",
             WindowMode::Fullscreen => "Fullscreen",
+        }
+    }
+}
+
+/// Frame generation's engine (#303, ADR 0004): whose shaders make the in-between frames. The
+/// cadence lock, the game clock, the hold and the Target are xReveal's under every one of them;
+/// a vendor engine only fills the picture, at twice the game's rate. XeSS FG isn't offered: its
+/// provider owns the presentation, and the per-refresh phase-true drawing is a contract.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    /// xReveal's own shaders, on every OS and GPU.
+    #[default]
+    Ours,
+    /// NVIDIA DLSS FG: RTX 40 and later, Windows.
+    Dlss,
+    /// AMD FSR 3 FG: any DX12 GPU, Windows.
+    Fsr,
+    /// Apple's MetalFX Frame Interpolation: Apple Silicon, macOS 14 and later.
+    MetalFx,
+}
+
+impl Engine {
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Ours => "xReveal",
+            // Company and technology, so the chip says who makes it (the person, 2026-12-23).
+            Engine::Dlss => "NVIDIA DLSS",
+            Engine::Fsr => "AMD FSR 3",
+            Engine::MetalFx => "Apple MetalFX",
+        }
+    }
+}
+
+/// How xReveal's engine makes the in-between frames while Frame generation is On (#298, #302).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality {
+    /// The motion-guarded crossfade: the cheapest, motion looks softer.
+    Blend,
+    /// The motion search and two-way warp (ADR 0003). The default.
+    #[default]
+    Flow,
+    /// The finer motion search: the sharpest, only on machines that can hold it.
+    Fine,
+}
+
+impl Quality {
+    /// The order the Quality chips offer, in.
+    pub const OFFERED: &'static [Quality] = &[Quality::Blend, Quality::Flow, Quality::Fine];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Quality::Blend => "Performance",
+            Quality::Flow => "Balanced",
+            Quality::Fine => "Quality",
+        }
+    }
+
+    /// The chip's hint (§2.3), measured in #302.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Quality::Blend => "Crossfades the last two frames. The cheapest; motion looks softer.",
+            Quality::Flow => "Follows the motion and warps it. The balance of cost and sharpness.",
+            Quality::Fine => "A finer motion search. The sharpest; shown only on machines that can hold it.",
         }
     }
 }
@@ -688,6 +790,21 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_and_quality_keys_round_trip_with_their_defaults() {
+        assert_eq!(Setup::default().frame_generation_engine, Engine::Ours);
+        assert_eq!(Setup::default().frame_generation_quality, Quality::Flow);
+        let dir = TempDir::new("engine");
+        std::fs::write(dir.file(), "frame-generation-engine = \"fsr\"\nframe-generation-quality = \"blend\"\n").unwrap();
+        let Loaded::Setup(setup) = load(&dir.file()) else { panic!("should load") };
+        assert_eq!(setup.frame_generation_engine, Engine::Fsr);
+        assert_eq!(setup.frame_generation_quality, Quality::Blend);
+        // Labels, for the drawer chips and the performance box's quiet line.
+        assert_eq!((Engine::Dlss.label(), Engine::Fsr.label(), Engine::MetalFx.label()), ("NVIDIA DLSS", "AMD FSR 3", "Apple MetalFX"));
+        assert_eq!(Quality::OFFERED, &[Quality::Blend, Quality::Flow, Quality::Fine]);
+        assert_eq!((Quality::Blend.label(), Quality::Flow.label(), Quality::Fine.label()), ("Performance", "Balanced", "Quality"));
+    }
+
+    #[test]
     fn starts_in_a_window_and_ignores_a_window_too_small_to_use() {
         assert_eq!(Setup::default().window_mode, WindowMode::Windowed);
         let dir = TempDir::new("window");
@@ -753,6 +870,19 @@ mod tests {
         let text = std::fs::read_to_string(dir.file()).unwrap();
         assert!(text.contains("frame-generation = true"), "{text}");
         assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(on)));
+    }
+
+    #[test]
+    fn probe_answers_are_saved_only_once_measured() {
+        let text = toml::to_string(&Setup::default()).unwrap();
+        assert!(!text.contains("frame-generation-probes"), "nothing measured, nothing saved: {text}");
+        let dir = TempDir::new("frame-generation-probes");
+        let probes = FrameGenProbes { machine: "xReveal 0.3.0 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8".into(), fine_ms: Some(2.8), metalfx_ms: None };
+        let measured = Setup { frame_generation_probes: probes, ..Setup::default() };
+        save(&dir.file(), &measured).unwrap();
+        let text = std::fs::read_to_string(dir.file()).unwrap();
+        assert!(text.contains("[frame-generation-probes]") && text.contains("fine-ms = 2.8") && !text.contains("metalfx-ms"), "{text}");
+        assert_eq!(load(&dir.file()), Loaded::Setup(Box::new(measured)));
     }
 
     #[test]
@@ -856,14 +986,21 @@ format = false
     #[test]
     fn autosave_waits_for_quiet_then_writes_the_latest() {
         let dir = TempDir::new("autosave");
-        let mut autosave = Autosave::new(dir.file(), Duration::from_millis(150));
+        let quiet = Duration::from_millis(150);
+        let mut autosave = Autosave::new(dir.file(), quiet);
         let mut setup = Setup::default();
         for offset in [-1, -2, -3] {
             setup.delay.av_sync_offset_ms = offset;
             autosave.changed(&setup);
         }
+        let last_change = std::time::Instant::now();
         std::thread::sleep(Duration::from_millis(50));
-        assert!(!dir.file().exists(), "not written while changes are still coming");
+        // Judged only if the look came inside the quiet period: a busy CI runner can wake this
+        // thread after it, when the file is rightly there (it failed that way on PR #309's CI).
+        let written = dir.file().exists();
+        if last_change.elapsed() < quiet {
+            assert!(!written, "not written while changes are still coming");
+        }
         // Then written once things are quiet. Poll rather than sleep a fixed time: busy CI
         // machines (GPU tests on the software renderer) can wake the saver thread late.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

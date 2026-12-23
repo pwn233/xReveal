@@ -204,6 +204,13 @@ pub struct XReveal {
     stay_awake: Option<crate::platform::StayAwake>,
     /// What Frame generation was doing at the last look (#265): its hint line follows it.
     frame_generation: crate::video::framegen::State,
+    /// What the vendor-engine probe said at the last look (#307): the drawer re-renders once it
+    /// lands, off the UI thread.
+    fsr_probe: crate::platform::FsrProbe,
+    /// The MetalFX budget probe's last seen answer: `None` until the video thread probed. Its
+    /// landing re-applies Frame generation (a remembered MetalFX picks up or falls back) and
+    /// re-renders the Engine row (#307, ADR 0004).
+    metalfx_seen: Option<bool>,
     /// Times the window was drawn since the last check, to notice when the UI goes still (#225).
     renders: u32,
     /// The wanted card was unplugged: open it again as soon as it is back.
@@ -264,6 +271,10 @@ impl XReveal {
             let remembered = store.setup.source.clone();
             match VideoPipeline::start(window, remembered.as_ref().map(|s| (s, store.setup.video_format)), camera_ready && remembered_input) {
                 Ok(video) => {
+                    // Before Frame generation is first applied (#308): remembered answers keep
+                    // the probes from running, and the new picture from holding while they would.
+                    #[cfg(target_os = "macos")]
+                    video.remember_probes(&store.setup.frame_generation_probes);
                     let status = video.description().to_owned();
                     (Some(video), status)
                 }
@@ -325,6 +336,8 @@ impl XReveal {
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             stay_awake: None,
             frame_generation: Default::default(),
+            fsr_probe: crate::platform::FsrProbe::Pending,
+            metalfx_seen: None,
             unplugged: false,
             next_retry: None,
             taken_over: None,
@@ -422,7 +435,31 @@ impl XReveal {
         if crate::drive::wanted() {
             crate::drive::start(window, cx);
         }
+        // Developer affordance, like XREVEAL_SYNTH (not part of any release path): open the
+        // drawer on a chosen tab at startup, so the hands-on drawer checks (#305, #307) are
+        // screenshot-able with no input automation on the machine. Handled in main.rs once
+        // the window is fully up: the drawer's own popup and its spawn both need that.
         this
+    }
+
+    /// The drawer affordance's tick (main.rs, `XREVEAL_DRAWER_TAB`): opens the drawer on
+    /// `tab` once the window has OS focus, and says whether the drawer is now open.
+    pub fn drawer_affordance_tick(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.drawer_open {
+            return true;
+        }
+        if !window.is_window_active() {
+            return false;
+        }
+        self.open_drawer_on(tab, window, cx);
+        true
+    }
+
+    /// The drawer affordance's open step (main.rs, `XREVEAL_DRAWER_TAB`): the drawer's tab,
+    /// then open.
+    pub fn open_drawer_on(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        self.drawer.update(cx, |d, cx| d.show_tab(tab, cx));
+        self.set_drawer_open(true, window, cx);
     }
 
     /// The last run left its marker (docs/spec/v1.md §2.11): look, off the UI thread, for what it
@@ -791,27 +828,102 @@ impl XReveal {
         }
     }
 
-    /// Hands the Frame generation setting to the video thread (#265).
+    /// Hands the Frame generation setting to the video thread (#265, #303). A vendor engine runs
+    /// only where it's offered (#303's hiding rule): a remembered engine this machine can't run —
+    /// FSR 3 without its runtime, DLSS without an RTX 40+, MetalFX on a PC — falls back to
+    /// xReveal's for the session and keeps its key.
     fn apply_frame_generation(&mut self) {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         if let Some(video) = &self.video {
-            video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target);
+            let engine = self.engine_in_use();
+            let quality = crate::video::framegen::quality_to_run(engine, self.store.setup.frame_generation_quality, self.fine_motion());
+            video.set_frame_generation(self.store.setup.frame_generation, self.store.setup.frame_generation_target, quality);
+            video.set_frame_generation_engine(engine);
+            crate::log::info("framegen", format!("applied: engine {engine:?} quality {quality:?} on {}", self.store.setup.frame_generation));
         }
+    }
+
+    /// The engine that actually runs: the remembered one, unless this machine can't hold it.
+    /// FSR 3 answers through its runtime probe; MetalFX through the device query plus §4's
+    /// budget probe, which the video thread runs at Frame generation's start (ADR 0004).
+    /// Never blocks: while any probe is pending, xReveal's runs, and the heartbeat re-applies
+    /// once the vendor answer lands (#307).
+    fn engine_in_use(&self) -> crate::setup::Engine {
+        match self.store.setup.frame_generation_engine {
+            crate::setup::Engine::Fsr if crate::platform::FSR_ENGINE_RUNS && crate::platform::fsr_probe() == crate::platform::FsrProbe::Available => {
+                crate::setup::Engine::Fsr
+            }
+            crate::setup::Engine::MetalFx
+                if self.video.as_ref().is_some_and(|v| v.metalfx_device_ok() && v.metalfx_ok() != Some(false)) =>
+            {
+                crate::setup::Engine::MetalFx
+            }
+            _ => crate::setup::Engine::Ours,
+        }
+    }
+
+    /// Whether the MetalFX engine is offered on this machine (the Engine row, ADR 0004): the
+    /// device must run it, and §4's budget probe must not have hidden it.
+    fn metalfx_offered(&self) -> bool {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(video) = &self.video {
+            return video.metalfx_device_ok() && video.metalfx_ok() != Some(false);
+        }
+        false
+    }
+
+    /// What the Fine-motion probe said (§4): `None` until the video thread has probed. Vendor
+    /// engines are hidden with the same mechanism once they exist (#307 builds them).
+    fn fine_motion(&self) -> Option<bool> {
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        if let Some(video) = &self.video {
+            return video.fine_motion();
+        }
+        None
     }
 
     /// Twice a second: Frame generation's sound delay follows its lock (it changes only when the
     /// cadence locks again), and its hint line follows what it's doing while the drawer shows.
+    /// The first tick with a live source starts the vendor-engine probe (background thread,
+    /// #307); the drawer re-renders once its answer lands.
     fn follow_frame_generation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         #[cfg(target_os = "macos")]
         if let Some(video) = &self.video {
             video.follow_screen();
+        }
+        // No probe while xReveal can't run FSR 3: its answer couldn't be used (FSR_ENGINE_RUNS).
+        if crate::platform::FSR_ENGINE_RUNS && self.video.as_ref().and_then(|v| v.current()).is_some() {
+            crate::platform::fsr_probe_start();
+        }
+        let probe = crate::platform::fsr_probe();
+        let probe_landed = probe != crate::platform::FsrProbe::Pending && self.fsr_probe == crate::platform::FsrProbe::Pending;
+        self.fsr_probe = probe;
+        if probe_landed {
+            // A remembered vendor engine picks up here if the probe came back good; if not,
+            // this re-applies xReveal's (the fallback) with the reason now known.
+            self.apply_frame_generation();
+        }
+        // A probe that measured this launch is remembered for the next (#308).
+        #[cfg(target_os = "macos")]
+        if let Some(probes) = self.video.as_ref().and_then(|v| v.probes())
+            && probes != self.store.setup.frame_generation_probes
+        {
+            self.store.update(|s| s.frame_generation_probes = probes);
+        }
+        let metalfx_ok = self.video.as_ref().and_then(|v| v.metalfx_ok());
+        let metalfx_landed = metalfx_ok.is_some() && self.metalfx_seen.is_none();
+        self.metalfx_seen = metalfx_ok;
+        if metalfx_landed {
+            // The MetalFX budget probe answered: a remembered MetalFX picks up (within budget)
+            // or falls back with the row hidden (ADR 0004's "the same probe that hides Fine").
+            self.apply_frame_generation();
         }
         let state = self.frame_generation_state();
         let buffering = self.store.setup.delay.buffering_frames.min(2) as f64 * self.capture_interval();
         self.sound.set_frame_generation_ms(state.sound_delay_ms(buffering), &self.store.setup);
         let changed = crate::video::framegen::hint_line(state) != crate::video::framegen::hint_line(self.frame_generation);
         self.frame_generation = state;
-        if changed && self.drawer_open {
+        if (changed || probe_landed || metalfx_landed) && self.drawer_open {
             self.refresh_drawer(window, cx);
         }
     }
@@ -1017,6 +1129,27 @@ impl XReveal {
             stay_awake: setup.stay_awake,
             frame_generation: setup.frame_generation,
             frame_generation_target: setup.frame_generation_target,
+            frame_generation_engine: setup.frame_generation_engine,
+            // Pending renders xReveal's alone — the probe never blocks the UI thread; the
+            // drawer re-renders when its answer lands (#307). MetalFX joins where the machine
+            // has it (ADR 0004); a machine with neither vendor engine shows xReveal's alone,
+            // and with only one engine the row disappears (§2.3).
+            engine_offered: {
+                let mut offered = vec![crate::setup::Engine::Ours];
+                if crate::platform::FSR_ENGINE_RUNS && matches!(self.fsr_probe, crate::platform::FsrProbe::Available) {
+                    offered.push(crate::setup::Engine::Fsr);
+                }
+                if self.metalfx_offered() {
+                    offered.push(crate::setup::Engine::MetalFx);
+                }
+                offered
+            },
+            fsr_unavailable: match self.fsr_probe {
+                crate::platform::FsrProbe::Unavailable(reason) => Some(reason),
+                _ => None,
+            },
+            frame_generation_quality: setup.frame_generation_quality,
+            fine_motion: self.fine_motion(),
             frame_generation_refresh: self.frame_generation_refresh(),
             frame_generation_available: crate::platform::frame_generation_supported(),
             frame_generation_state: self.frame_generation_state(),
@@ -1232,6 +1365,7 @@ impl XReveal {
             cx.new(|cx| DrawerWindow::new(model, tab, side, main_entity, main_window, window, cx))
         }) {
             Ok((handle, host)) => {
+                crate::log::info("app", "drawer popup opened");
                 // A first reading for the Input level meter before it's shown (#180): a new
                 // drawer's meter would otherwise say "No sound playing" until the first one, 50 ms
                 // later, and the Audio tab's settings would jump up when that line goes.
@@ -1251,7 +1385,10 @@ impl XReveal {
                 self.drawer_window = Some((handle, host));
                 self.place_popups(window, cx);
             }
-            Err(error) => self.status = format!("Couldn't open settings: {error}"),
+            Err(error) => {
+                crate::log::info("app", format!("drawer popup FAILED: {error}"));
+                self.status = format!("Couldn't open settings: {error}")
+            }
         }
     }
 
@@ -1925,6 +2062,14 @@ impl XReveal {
                 self.store.update(|s| s.frame_generation = on);
                 self.apply_frame_generation();
             }
+            DrawerEvent::FrameGenerationQuality(quality) => {
+                self.store.update(|s| s.frame_generation_quality = quality);
+                self.apply_frame_generation();
+            }
+            DrawerEvent::FrameGenerationEngine(engine) => {
+                self.store.update(|s| s.frame_generation_engine = engine);
+                self.apply_frame_generation();
+            }
             DrawerEvent::FrameGenerationTarget(target) => {
                 self.store.update(|s| s.frame_generation_target = target);
                 self.apply_frame_generation();
@@ -2223,6 +2368,23 @@ impl XReveal {
             strip: self.hiccups.strip(now),
             to_picture: crate::video::time_to_picture(crate::video::FIRST_PRESENT.get().copied(), crate::video::ACCESS_GRANTED.get().copied()),
             frame_generation: self.frame_generation_state().rates(),
+            // What makes the in-betweens while Frame generation is On: xReveal's Quality, or a
+            // vendor engine's label (#303) — the engine the video thread actually runs (its
+            // fallbacks live there), not merely the remembered one.
+            frame_generation_maker: self.frame_generation_state().rates().map(|_| {
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                if let Some(video) = &self.video {
+                    let engine = video.frame_generation_engine();
+                    if engine != crate::setup::Engine::Ours {
+                        return engine.label().to_owned();
+                    }
+                    return video.frame_generation_quality().label().to_owned();
+                }
+                match self.store.setup.frame_generation_engine {
+                    crate::setup::Engine::Ours => self.store.setup.frame_generation_quality.label().to_owned(),
+                    engine => engine.label().to_owned(),
+                }
+            }),
         }
     }
 }

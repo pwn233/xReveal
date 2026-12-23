@@ -51,6 +51,35 @@ const YUY2: u32 = u32::from_be_bytes(*b"yuvs");
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
 
+/// The Fine-motion budget (§4), for the remembered answers' log line.
+pub(super) const FINE_BUDGET_MS: f64 = framegen::FINE_BUDGET_MS;
+
+/// What the remembered probe answers are keyed by (#308): xReveal's version, the OS build, the
+/// GPU and the Fine block size (a developer override changes what the Fine probe costs).
+pub(super) fn probe_machine(device: &ProtocolObject<dyn MTLDevice>) -> String {
+    let block = framegen::fine_block();
+    format!("xReveal {} · {} · {} · Fine {block}×{block}", crate::whats_new::VERSION, super::crash::os_version(), device.name())
+}
+
+/// Puts remembered probe answers in place when they were measured on this same machine, before
+/// Frame generation first starts (#308): the probes then don't run, so the picture that has just
+/// started doesn't hold while they do. The same rules as the probes' own answers decide. Returns
+/// whether they were used.
+pub(super) fn seed_probes(fg: &mut crate::video::FrameGenShared, remembered: &crate::setup::FrameGenProbes, machine: &str) -> bool {
+    if remembered.machine != machine || remembered.is_empty() {
+        return false;
+    }
+    if let Some(ms) = remembered.fine_ms {
+        fg.fine_ms = Some(ms);
+        fg.fine_ok = Some(framegen::fine_offered(Some(ms)));
+    }
+    if let Some(ms) = remembered.metalfx_ms {
+        fg.metalfx_ms = Some(ms);
+        fg.metalfx_ok = Some(ms <= super::metalfx::METALFX_BUDGET_MS);
+    }
+    true
+}
+
 /// Runs until the slot is closed. While Frame generation is On it runs [`generate::run`], and
 /// today's frame-driven loop otherwise.
 pub fn run(target: RenderTarget, slot: &FrameSlot<PixelBuffer>, shared: Arc<VideoShared>) {
@@ -112,7 +141,7 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
                     // Keep the previous frame's buffers alive until the GPU is done with them.
                     if let Some(previous) = in_flight.replace(next) {
                         previous.command_buffer.waitUntilCompleted();
-                        record_gpu_time(shared, &previous.command_buffer);
+                        record_gpu_time(shared, &previous.command_buffer, "off-draw");
                     }
                 }
                 Ok(None) => {}
@@ -128,7 +157,7 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
     );
     if let Some(last) = in_flight {
         last.command_buffer.waitUntilCompleted();
-        record_gpu_time(shared, &last.command_buffer);
+        record_gpu_time(shared, &last.command_buffer, "off-draw");
     }
     ended
 }
@@ -137,6 +166,8 @@ fn off(renderer: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<Vide
 pub struct VideoPass {
     pub queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     pipeline: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    /// The engine path (MetalFX, ADR 0004): an already-decoded colour frame through the plan.
+    passthrough: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// The compiled video shader library, which Frame generation's blend mode is also built from.
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
 }
@@ -148,15 +179,19 @@ impl VideoPass {
             .newLibraryWithSource_options_error(&NSString::from_str(SHADER), None)
             .map_err(|e| format!("video shader failed to compile: {}", e.localizedDescription()))?;
         let function = |name: &str| library.newFunctionWithName(&NSString::from_str(name)).ok_or(format!("missing {name}"));
-        let descriptor = MTLRenderPipelineDescriptor::new();
-        let (vertex, fragment) = (function("fullscreen_vertex")?, function("video_fragment")?);
-        descriptor.setVertexFunction(Some(&vertex));
-        descriptor.setFragmentFunction(Some(&fragment));
-        unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        let pipeline = device
-            .newRenderPipelineStateWithDescriptor_error(&descriptor)
-            .map_err(|e| format!("video pipeline failed: {}", e.localizedDescription()))?;
-        Ok(Self { queue, pipeline, library })
+        let pipeline_for = |fragment: &str| -> Result<Retained<ProtocolObject<dyn MTLRenderPipelineState>>, String> {
+            let descriptor = MTLRenderPipelineDescriptor::new();
+            let (vertex, fragment) = (function("fullscreen_vertex")?, function(fragment)?);
+            descriptor.setVertexFunction(Some(&vertex));
+            descriptor.setFragmentFunction(Some(&fragment));
+            unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) }.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            device
+                .newRenderPipelineStateWithDescriptor_error(&descriptor)
+                .map_err(|e| format!("video pipeline failed: {}", e.localizedDescription()))
+        };
+        let pipeline = pipeline_for("video_fragment")?;
+        let passthrough = pipeline_for("passthrough_fragment")?;
+        Ok(Self { queue, pipeline, passthrough, library })
     }
 
     /// Encodes one frame: clears `target` to black and draws `planes` through `plan`.
@@ -187,6 +222,35 @@ impl VideoPass {
         encoder.endEncoding();
         Ok(())
     }
+
+    /// Encodes one already-decoded colour frame (the engine path, ADR 0004): `picture` through
+    /// `plan` into `target`. The same geometry the planes would get.
+    pub fn encode_passthrough(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        target: &ProtocolObject<dyn MTLTexture>,
+        picture: &ProtocolObject<dyn MTLTexture>,
+        plan: &Plan,
+    ) -> Result<(), String> {
+        let pass = MTLRenderPassDescriptor::new();
+        let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(target));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setClearColor(MTLClearColor { red: 0.0, green: 0.0, blue: 0.0, alpha: 1.0 });
+        attachment.setStoreAction(MTLStoreAction::Store);
+
+        let encoder = command_buffer.renderCommandEncoderWithDescriptor(&pass).ok_or("no render encoder")?;
+        let vp = plan.viewport;
+        encoder.setRenderPipelineState(&self.passthrough);
+        encoder.setViewport(MTLViewport { originX: vp.x, originY: vp.y, width: vp.width, height: vp.height, znear: 0.0, zfar: 1.0 });
+        unsafe {
+            encoder.setFragmentTexture_atIndex(Some(picture), 0);
+            encoder.setFragmentBytes_length_atIndex(NonNull::from(&plan.params).cast(), size_of::<ShaderParams>(), 0);
+            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 3);
+        }
+        encoder.endEncoding();
+        Ok(())
+    }
 }
 
 struct Renderer {
@@ -204,10 +268,14 @@ const MAX_SURFACES: usize = 16;
 
 /// Everything a submitted frame still needs until the GPU has finished with it.
 /// Adds a completed frame's GPU time to the video pass's total (#218): what a Metal System Trace
-/// shows for it, unlike macOS's per-process counter (#200).
-fn record_gpu_time(shared: &VideoShared, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>) {
+/// shows for it, unlike macOS's per-process counter (#200). `tag` names the buffer's work for the
+/// XREVEAL_GPU_DEBUG span log (#307).
+fn record_gpu_time(shared: &VideoShared, command_buffer: &ProtocolObject<dyn MTLCommandBuffer>, tag: &str) {
     let (start, end) = (command_buffer.GPUStartTime(), command_buffer.GPUEndTime());
     if start.is_finite() && end.is_finite() && end > start {
+        if std::env::var_os("XREVEAL_GPU_DEBUG").is_some_and(|v| v == "1") {
+            eprintln!("gpu: {tag} span {start:.3}..{end:.3} = {:.3}", end - start);
+        }
         lock(&shared.gpu).span(std::time::Instant::now(), start, end);
     }
 }
@@ -248,6 +316,13 @@ impl Renderer {
             lock(&shared.stats).presented(stamps, at, false);
         });
         unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&on_presented)) };
+        // NOTE (#307): the present rides IN this buffer, deliberately. A split-present buffer
+        // (work commits clean, a tiny buffer presents) was tried and measured worse: on this
+        // OS the buffer windows are scheduler residency, not pure execution, and the buffer
+        // after the present absorbs the remaining flip wait into its own window — the wait
+        // moved into the pre-pass spans, the total went up (42% → 72%). Whatever counted
+        // buffer follows the present in the in-order queue pays the wait; a work-only number
+        // needs per-encoder counter sampling, not window arithmetic.
         command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
         command_buffer.commit();
 
@@ -357,6 +432,35 @@ fn with_luma<R>(image: &CVPixelBuffer, (width, height): (usize, usize), step: us
     });
     unsafe { CVPixelBufferUnlockBaseAddress(image, read_only) };
     result
+}
+
+#[cfg(test)]
+mod probe_seed_tests {
+    use super::*;
+    use crate::setup::FrameGenProbes;
+
+    const HERE: &str = "xReveal 0.3.0 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8";
+
+    #[test]
+    fn remembered_answers_count_only_on_the_same_machine() {
+        let remembered = FrameGenProbes { machine: HERE.into(), fine_ms: Some(2.8), metalfx_ms: Some(4.8) };
+        let mut fg = crate::video::FrameGenShared::default();
+        assert!(!seed_probes(&mut fg, &remembered, "xReveal 0.3.1 · macOS 27.2.1 (26B131) · Apple M3 · Fine 8×8"), "an update probes again");
+        assert_eq!((fg.fine_ok, fg.metalfx_ok, fg.fine_ms), (None, None, None));
+        assert!(seed_probes(&mut fg, &remembered, HERE));
+        assert_eq!((fg.fine_ok, fg.metalfx_ok), (Some(false), Some(false)), "both over the 2.5 ms budget");
+        assert_eq!((fg.fine_ms, fg.metalfx_ms), (Some(2.8), Some(4.8)));
+    }
+
+    #[test]
+    fn a_missing_answer_leaves_its_probe_to_run() {
+        let remembered = FrameGenProbes { machine: HERE.into(), fine_ms: Some(1.9), metalfx_ms: None };
+        let mut fg = crate::video::FrameGenShared::default();
+        assert!(seed_probes(&mut fg, &remembered, HERE));
+        assert_eq!(fg.fine_ok, Some(true));
+        assert_eq!(fg.metalfx_ok, None, "MetalFX not measured yet: its probe runs when it's asked for");
+        assert!(!seed_probes(&mut fg, &FrameGenProbes { machine: HERE.into(), ..Default::default() }, HERE));
+    }
 }
 
 #[cfg(test)]

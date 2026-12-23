@@ -151,13 +151,14 @@ float4 ps_main(VertexOut i) : SV_Target {
 // moves. A and B stay in their own planes (B in t0/t1, as in `ps_main`; A in t2/t3).
 
 cbuffer Gen : register(b1) {
-    float4 gen; // x phase (0 = A, 1 = B), y the field is this pair's (1/0)
+    float4 gen; // x phase (0 = A, 1 = B), y the field is this pair's (1/0), z the verification mask is live (1/0)
 };
 
 Texture2D<float4> a_first : register(t2);
 Texture2D<float4> a_second : register(t3);
 Texture2D<float4> flow : register(t4);         // per half-res pixel: A → B motion in UV, z match cost
 Texture2D<float4> global_stats : register(t5); // mean A, mean B, mean |A − B|, mean block residual
+Texture2D<float> verify : register(t6);        // Fine motion's per-half-res-pixel warp reliability (1 = warp freely)
 
 // Thresholds, in luma 0..1 (gamma-encoded). Tuned by eye on the PS5 (#258); tuned again in the
 // hands-on checks.
@@ -205,6 +206,12 @@ float4 ps_blend(VertexOut i) : SV_Target {
     }
     float consistent = 1.0 - saturate((spread - 4.0) / 12.0);
     float w = conf * (1.0 - still) * consistent;
+    // Fine motion's verification mask (#298): a measured reliability at occlusion edges and
+    // wrong vectors, where the field doesn't agree with itself across the pair. Off, this is a
+    // texture of ones and the weight is today's.
+    if (gen.z > 0.5) {
+        w *= verify.SampleLevel(bilinear, src, 0);
+    }
     float2 vpx = v * sizes.xy;
     float3 o = blend;
     [branch] if (w > 0.002 && dot(vpx, vpx) > 0.01) {

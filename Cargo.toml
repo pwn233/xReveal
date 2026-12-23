@@ -45,6 +45,9 @@ objc2-core-media-io = { version = "0.3", default-features = false, features = ["
 objc2-core-video = { version = "0.3", features = ["objc2-metal", "objc2-io-surface"] }
 objc2-foundation = "0.3"
 objc2-metal = { version = "0.3", features = ["block2", "objc2-io-surface"] }
+# The MetalFX vendor engine's interpolator (ADR 0004, b73f61b) — Apple-only, so it must
+# not sit in the common table: objc2 refuses to compile off macOS and breaks Windows.
+objc2-metal-fx = { version = "0.3.2", features = ["MTLFXFrameInterpolator", "MTLFXDefines", "alloc"] }
 # The capture buffers' IOSurfaces, wrapped as Metal textures once per buffer (#118).
 objc2-io-surface = "0.3"
 # Metal's "presented" callback (the frame's on-screen time) is an Objective-C block.
@@ -61,6 +64,8 @@ windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    # FSR 3's vendor runtime runs on its own D3D12 device (ADR 0004, #303).
+    "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Direct3D_Fxc",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
@@ -74,7 +79,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
-    # After a crash: Application event 1000 (#205).
+    # After a crash: Application event 1000 (#205). The FSR handshake's fault logger (#307).
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
     "Win32_System_EventLog",
     "Win32_System_LibraryLoader",
     "Win32_System_Ole",

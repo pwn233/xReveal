@@ -25,7 +25,70 @@ use crate::video::signal::{Observed, OpenError};
 use crate::video::slot::FrameSlot;
 use crate::video::timing::{DelaySettings, Summary};
 use crate::video::{VideoShared, lock};
-use capture::{Capture, PixelBuffer};
+use capture::{Capture as DeviceCapture, PixelBuffer};
+
+mod metalfx;
+mod synth;
+
+/// The developer synthetic source (`XREVEAL_SYNTH=1`): known ground-truth frames, no device.
+fn synth_enabled() -> bool {
+    std::env::var("XREVEAL_SYNTH").is_ok_and(|v| v == "1")
+}
+
+fn synth_sources() -> Vec<SourceInfo> {
+    vec![SourceInfo {
+        identity: SourceIdentity { os_id: "synth://reel".into(), serial: None, model: None, name: "Synthetic reel".into() },
+        external: true,
+        formats: vec![source::NativeFormat { width: 1280, height: 720, fps: synth::fps(), pixel: source::PixelKind::Nv12 }],
+    }]
+}
+
+/// Every capture device, plus the synthetic reel when `XREVEAL_SYNTH=1`.
+fn sources_with_synth() -> Vec<SourceInfo> {
+    let mut sources = capture::list_sources();
+    if synth_enabled() {
+        sources.extend(synth_sources());
+    }
+    sources
+}
+
+/// The active capture: a capture device, or the developer synthetic source.
+enum Capture {
+    Device(DeviceCapture),
+    Synth(synth::SynthCapture),
+}
+
+impl Capture {
+    fn stop(&self) {
+        match self {
+            Self::Device(capture) => capture.stop(),
+            Self::Synth(capture) => capture.stop(),
+        }
+    }
+
+    fn description(&self) -> String {
+        match self {
+            Self::Device(capture) => capture.description.clone(),
+            Self::Synth(capture) => capture.description(),
+        }
+    }
+
+    /// The (width, height, fps) the source runs at. The reel runs exactly what it says.
+    fn running_format(&self) -> (u32, u32, f64) {
+        match self {
+            Self::Device(capture) => capture.running_format(),
+            Self::Synth(_) => (1280, 720, synth::fps()),
+        }
+    }
+}
+
+/// Starts `os_id`: a capture device, or the synthetic reel when its `os_id` is asked for.
+fn start_capture(slot: Arc<FrameSlot<PixelBuffer>>, os_id: &str, native: source::NativeFormat) -> Result<Capture, OpenError> {
+    if os_id == "synth://reel" {
+        return synth::SynthCapture::start(slot).map(Capture::Synth);
+    }
+    capture::Capture::start(slot, os_id, native).map(Capture::Device)
+}
 
 /// The live picture: the video surface and thread live as long as this does; the capture can be
 /// switched to another Source or Video format without recreating them.
@@ -47,6 +110,10 @@ pub struct VideoPipeline {
     layer: objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>,
     /// GPUI's view, to ask AppKit about the window's screen and whether it's minimised (#265).
     view: objc2::rc::Retained<objc2_app_kit::NSView>,
+    /// Whether this machine's GPU runs the MetalFX engine (ADR 0004's device query).
+    metalfx_device: bool,
+    /// What remembered probe answers must have been measured on (#308).
+    probe_machine: String,
 }
 
 impl VideoPipeline {
@@ -65,6 +132,11 @@ impl VideoPipeline {
 
         let slot = Arc::new(FrameSlot::new());
         let shared = Arc::new(VideoShared::default());
+        // The MetalFX engine's device query (ADR 0004), answered once: the same GPU the video
+        // thread renders with.
+        let metalfx_device = metalfx::device_ok(&target.device);
+        crate::log::info("video", format!("MetalFX device query: {metalfx_device}"));
+        let probe_machine = render::probe_machine(&target.device);
         let video_thread = {
             let (slot, shared) = (slot.clone(), shared.clone());
             std::thread::Builder::new()
@@ -79,12 +151,14 @@ impl VideoPipeline {
             open_error: None,
             started: None,
             status: "No input found.".into(),
-            sources: capture::list_sources(),
+            sources: sources_with_synth(),
             slot,
             shared,
             video_thread: Some(video_thread),
             layer,
             view,
+            metalfx_device,
+            probe_machine,
         };
         if show {
             pipeline.show_launch(remembered);
@@ -119,23 +193,27 @@ impl VideoPipeline {
 
     /// Lists the capture devices again (e.g. after a card is plugged in).
     pub fn refresh_sources(&mut self) {
-        self.sources = capture::list_sources();
+        self.sources = sources_with_synth();
     }
 
     /// Shows Source `os_id` at `choice`, replacing the current capture. The video surface stays;
     /// the picture restarts briefly (docs/spec/v1.md §2.3).
     pub fn switch_to(&mut self, os_id: &str, choice: VideoFormat) -> Result<(), String> {
-        let info = self.sources.iter().find(|s| s.identity.os_id == os_id).ok_or("That input isn't connected.")?;
-        let native = source::best_native(&info.formats, choice).ok_or(format!("{} doesn't offer {choice}.", info.identity.name))?;
-        let identity = info.identity.clone();
+        let (identity, formats) = {
+            let info = self.sources.iter().find(|s| s.identity.os_id == os_id).ok_or("That input isn't connected.")?;
+            (info.identity.clone(), info.formats.clone())
+        };
+        let native = source::best_native(&formats, choice).ok_or_else(|| format!("{} doesn't offer {choice}.", identity.name));
         self.wanted = Some((identity.clone(), choice));
         self.release();
-        let capture = Capture::start(self.slot.clone(), os_id, native).inspect_err(|e| self.open_error = Some(e.clone())).map_err(|e| e.message().to_owned())?;
+        let capture = start_capture(self.slot.clone(), os_id, native?)
+            .inspect_err(|e| self.open_error = Some(e.clone()))
+            .map_err(|e| e.message().to_owned())?;
         self.open_error = None;
         self.current = Some((identity, choice));
         self.started = Some(Instant::now());
         lock(&self.shared.flat).reset();
-        self.status = capture.description.clone();
+        self.status = capture.description();
         self.capture = Some(capture);
         Ok(())
     }
@@ -183,7 +261,9 @@ impl VideoPipeline {
         let (identity, _) = self.wanted.as_ref()?;
         let started = self.started;
         Some(Observed {
-            connected: capture::is_connected(&identity.os_id),
+            // The synthetic reel is always "connected": it isn't an AVCaptureDevice, so the
+            // device lookup can't see it (XREVEAL_SYNTH=1, developer-only).
+            connected: (synth_enabled() && identity.os_id == "synth://reel") || capture::is_connected(&identity.os_id),
             busy: matches!(self.open_error, Some(OpenError::Busy(_))),
             since_start: started.map_or_else(Default::default, |t| t.elapsed()),
             since_frame: self.slot.last_put().filter(|t| started.is_some_and(|s| *t >= s)).map(|t| t.elapsed()),
@@ -223,12 +303,71 @@ impl VideoPipeline {
     }
 
     /// Hands Frame generation's setting to the video thread (#265). Display links need macOS 14:
-    /// before it, it stays Off (and its row is hidden).
-    pub fn set_frame_generation(&self, on: bool, target: Option<u32>) {
+    /// before it, it stays Off (and its row is hidden). The Quality applies live (#303).
+    pub fn set_frame_generation(&self, on: bool, target: Option<u32>, quality: crate::setup::Quality) {
         let on = on && frame_generation_supported();
         let mut shared = lock(&self.shared.framegen);
         shared.on = on;
         shared.target = target.map(f64::from);
+        shared.quality = quality;
+    }
+
+    /// Whether this machine can hold Fine motion (§4's probe): `None` until the probe ran or its
+    /// remembered answer was put in place, `Some(false)` when it hides Fine.
+    pub fn fine_motion(&self) -> Option<bool> {
+        lock(&self.shared.framegen).fine_ok
+    }
+
+    /// Puts the probes' remembered answers in place when they were measured on this same machine
+    /// (#308). Call it before Frame generation is first applied: the video thread probes only
+    /// once it's On, so the probes then don't run and the picture that has just started doesn't
+    /// hold while they would.
+    pub fn remember_probes(&self, remembered: &crate::setup::FrameGenProbes) {
+        let used = render::seed_probes(&mut lock(&self.shared.framegen), remembered, &self.probe_machine);
+        let ms = |v: Option<f64>, budget: f64| v.map_or("not measured yet".to_owned(), |ms| format!("{ms:.2} ms a pair (budget {budget})"));
+        if used {
+            let (fine, metalfx) = (ms(remembered.fine_ms, render::FINE_BUDGET_MS), ms(remembered.metalfx_ms, metalfx::METALFX_BUDGET_MS));
+            crate::log::info("framegen", format!("the probes' answers are remembered from an earlier launch: Fine motion {fine}, MetalFX {metalfx}"));
+        } else if !remembered.is_empty() {
+            crate::log::info("framegen", format!("the remembered probe answers were measured on {:?}, not this machine; the probes run again", remembered.machine));
+        }
+    }
+
+    /// The probes' answers to remember for the next launch (#308), once either has one.
+    pub fn probes(&self) -> Option<crate::setup::FrameGenProbes> {
+        let fg = lock(&self.shared.framegen);
+        let probes = crate::setup::FrameGenProbes { machine: self.probe_machine.clone(), fine_ms: fg.fine_ms, metalfx_ms: fg.metalfx_ms };
+        (!probes.is_empty()).then_some(probes)
+    }
+
+    /// Whether this machine can run the MetalFX engine (ADR 0004): the framework's own device
+    /// query, answered once at construction. The §4 budget probe runs at Frame generation's
+    /// start and lands in [`Self::metalfx_ok`].
+    pub fn metalfx_device_ok(&self) -> bool {
+        self.metalfx_device
+    }
+
+    /// Hands the effective engine to the video thread (ADR 0004): it runs it, and writes back
+    /// what actually runs (a failed start falls back to xReveal's with a plain line).
+    pub fn set_frame_generation_engine(&self, engine: crate::setup::Engine) {
+        lock(&self.shared.framegen).engine = engine;
+    }
+
+    /// Which engine actually runs (the video thread writes back a fallback).
+    pub fn frame_generation_engine(&self) -> crate::setup::Engine {
+        lock(&self.shared.framegen).engine
+    }
+
+    /// The Quality the video thread runs (its Fine-motion fallback lives here too).
+    pub fn frame_generation_quality(&self) -> crate::setup::Quality {
+        lock(&self.shared.framegen).quality
+    }
+
+    /// Whether the machine can hold the MetalFX engine (§4's probe): `None` until the video
+    /// thread probed it, `Some(false)` when it can't — the Engine row hides MetalFX and the
+    /// session runs xReveal's.
+    pub fn metalfx_ok(&self) -> Option<bool> {
+        lock(&self.shared.framegen).metalfx_ok
     }
 
     /// The refresh rate Frame generation last saw, once it has run.
@@ -305,7 +444,7 @@ impl VideoPipeline {
         use crate::video::slot::Taken;
         use std::time::Duration;
         let slot = Arc::new(FrameSlot::<PixelBuffer>::new());
-        let capture = Capture::start(slot.clone(), os_id, native).map_err(|e| e.message().to_owned())?;
+        let capture = start_capture(slot.clone(), os_id, native).map_err(|e| e.message().to_owned())?;
         let started = Instant::now();
         let mut last = None::<Instant>;
         let mut gaps = Vec::new();
@@ -319,7 +458,7 @@ impl VideoPipeline {
             }
         }
         capture.stop();
-        Ok((capture.description.clone(), gaps))
+        Ok((capture.description(), gaps))
     }
 }
 

@@ -147,6 +147,17 @@ fragment float4 video_fragment(VertexOut in [[stage_in]],
     return float4(shade(first, second, p, source_uv(p, in.uv), int(p.misc.y + 0.5)), 1.0);
 }
 
+// The engine's picture (MetalFX's path, ADR 0004): an already-decoded, already-interpolated
+// colour frame — the video pass's own decode of the pair's planes, or the engine's intermediate
+// — sampled where the plan maps it. The vendor engine shows this instead of the blend mode's
+// planes; the geometry stays the video pass's.
+fragment float4 passthrough_fragment(VertexOut in [[stage_in]],
+                                     texture2d<float> picture [[texture(0)]],
+                                     constant Params& p [[buffer(0)]]) {
+    constexpr sampler bilinear(coord::normalized, filter::linear, address::clamp_to_edge);
+    return float4(picture.sample(bilinear, source_uv(p, in.uv)).rgb, 1.0);
+}
+
 // ---------------------------------------------------------------- Frame generation's blend mode
 //
 // While Frame generation is On (docs/spec/v1.md §3.3, §3.4; ADR 0003), each refresh runs this
@@ -176,8 +187,9 @@ fragment float4 blend_fragment(VertexOut in [[stage_in]],
                                texture2d<float> a_second [[texture(3)]],
                                texture2d<float> flow [[texture(4)]],         // per half-res pixel: A → B motion in UV, z match cost
                                texture2d<float> global_stats [[texture(5)]], // mean A, mean B, mean |A − B|, mean block residual
+                               texture2d<float> verify [[texture(6)]],       // Fine motion's per-half-res-pixel warp reliability (1 = warp freely)
                                constant Params& p [[buffer(0)]],
-                               constant float4& gen [[buffer(1)]]) {        // x phase (0 = A, 1 = B), y the field is this pair's (1/0)
+                               constant float4& gen [[buffer(1)]]) {        // x phase (0 = A, 1 = B), y the field is this pair's (1/0), z the verification mask is live (1/0)
     int layout = int(p.misc.y + 0.5);
     float2 src = source_uv(p, in.uv);
     float t = gen.x;
@@ -215,6 +227,12 @@ fragment float4 blend_fragment(VertexOut in [[stage_in]],
     }
     float consistent = 1.0 - saturate((spread - 4.0) / 12.0);
     float w = conf * (1.0 - still) * consistent;
+    // Fine motion's verification mask (#298): a measured reliability at occlusion edges and
+    // wrong vectors, where the field doesn't agree with itself across the pair. Off, this is a
+    // texture of ones and the weight is today's.
+    if (gen.z > 0.5) {
+        w *= verify.sample(bilinear_uv, src, level(0)).r;
+    }
     float2 vpx = v * p.sizes.xy;
     float3 o = blend;
     if (w > 0.002 && dot(vpx, vpx) > 0.01) {

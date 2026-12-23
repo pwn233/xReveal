@@ -26,6 +26,26 @@ use gpui_kit::*;
 use crate::app::XReveal;
 
 fn main() {
+    // The vendor-runtime probe child (fsr.rs's subprocess probe): attempt the FSR 3 handshake
+    // in isolation and report by exit code. A provider fault must never take the real app down,
+    // so this runs before anything else — no log, no crash folder, no window.
+    #[cfg(target_os = "windows")]
+    if std::env::var_os("XREVEAL_FSR_SELF_PROBE").is_some() {
+        std::process::exit(crate::platform::windows::fsr::self_probe_exit_code());
+    }
+    // The taskbar's grouping button keeps showing the exe's embedded icon even after
+    // WM_SETICON and the class swap (spotted live, #305): Windows builds that button from a
+    // cached identity. Setting our own AppUserModelID — before GPUI can, and carried by no
+    // installed shortcut — makes the shell build the button fresh from the window's live
+    // icons, so the taskbar follows the Accent. The pinned shortcut stays violet and keeps
+    // its own button while xReveal runs (the #304 contract).
+    #[cfg(target_os = "windows")]
+    {
+        let id = windows::core::HSTRING::from("xReveal.icon");
+        unsafe {
+            let _ = windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID(windows::core::PCWSTR(id.as_ptr()));
+        }
+    }
     // The log and the panic hook first, so everything after is covered (docs/spec/v1.md §2.11).
     crash::init();
     let folder = crash::folder();
@@ -72,7 +92,7 @@ fn main() {
             ..Default::default()
         };
 
-        let (window, _) = gpui_kit::open_window(options, cx, move |window, cx| {
+        let (window, view) = gpui_kit::open_window(options, cx, move |window, cx| {
             window.set_window_title("xReveal");
             cx.new(|cx| XReveal::new(window, cx, store, last_run))
         })
@@ -91,6 +111,31 @@ fn main() {
                     setup::WindowMode::Fullscreen => window.on_next_frame(|window, _| app::toggle_borderless(window)),
                     setup::WindowMode::Borderless => window.on_next_frame(|window, cx| app::set_borderless(window, true, None, std::time::Duration::ZERO, cx)),
                     setup::WindowMode::Windowed => {}
+                }
+                // The drawer affordance: XREVEAL_DRAWER_TAB names a tab and the drawer opens
+                // on it once the window has OS focus — a background-launched app gets none
+                // until something grants it (the check script's title-bar click). Developer
+                // only, like XREVEAL_SYNTH; not part of any release path.
+                if let Some(tab) = std::env::var_os("XREVEAL_DRAWER_TAB").map(|t| match t.to_string_lossy().as_ref() {
+                    "display" => crate::drawer::Tab::Display,
+                    "colour" => crate::drawer::Tab::Colour,
+                    "audio" => crate::drawer::Tab::Audio,
+                    "interface" => crate::drawer::Tab::Interface,
+                    _ => crate::drawer::Tab::Source,
+                }) {
+                    view.update(cx, |_, cx| {
+                        cx.spawn_in(window, async move |this, cx| {
+                            for _ in 0..30 {
+                                cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                                let opened = this.update_in(cx, |this, window, cx| this.drawer_affordance_tick(tab, window, cx))
+                                .unwrap_or(true);
+                                if opened {
+                                    break;
+                                }
+                            }
+                        })
+                        .detach();
+                    });
                 }
                 // Closing the window (its close button, Alt+F4) quits, saving the setup on the way
                 // out (#235). The quit starts while the window is still open: once it has gone, so

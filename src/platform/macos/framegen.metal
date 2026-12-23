@@ -6,11 +6,14 @@
 //
 // 1. A half-res luma pyramid (5 levels) straight from the frame's own upload planes.
 // 2. A block-matching motion field (8x8 blocks, coarse to fine, two-way: A at x - v/2 against B at
-//    x + v/2), with the last pair's field as a candidate.
+//    x + v/2), with the last pair's field as a candidate. The finest level's block size is a
+//    parameter (`cs_more.z`): 4x4 blocks with a full 8x8 SAD patch is the Fine motion tier
+//    (#298), 8x8 is today's Flow.
 // 3. A 3x3 median of the finest field.
 // 4. Per half-res pixel, the smoothed block vector, its match cost and the in-place change.
 // 5. Global stats for the guards: mean A, mean B, mean |A - B| on the coarsest level and the mean
-//    block residual at the best vectors.
+//    block residual at the best vectors. Fine motion adds a per-pixel verification mask
+//    (`cs_verify`): how well the field agrees with itself across the pair.
 //
 // The per-refresh warp and blend is the video pass's blend mode (`video.metal`, `blend_fragment`).
 // Designed after the AMD FidelityFX Optical Flow family (MIT), written from scratch. Mirrors
@@ -24,8 +27,8 @@ constexpr sampler bilinear(coord::normalized, filter::linear, address::clamp_to_
 struct Cs {
     float4 cs_size;   // xy output size, zw input size (texels)
     float4 cs_search; // x radius (texels of this level), y coarsest (1/0), z lambda, w zero-vector bias
-    float4 cs_extra;  // x half-texel refine / residual wanted (1/0), y history scale, z history on (1/0), w layout
-    float4 cs_more;   // xy level-0 luma size
+    float4 cs_extra;  // x sub-texel refine / residual wanted (1/0), y history scale, z history on (1/0), w layout
+    float4 cs_more;   // xy level-0 luma size, z this level's block size (texels: 8, or 4 on Fine motion's finest), w an extra quarter-texel refine ring (1/0)
 };
 
 // Bindings, by kernel: uniforms buffer(0); textures 0 plane (the frame's first upload plane),
@@ -147,7 +150,7 @@ static void argmin(uint tid, float cost, float sad, float2 v, threadgroup float*
 // Last pair's vector for the block centred at `centre` (UV), scaled to this pair's span.
 static float2 from_history(texture2d<float> history, constant Cs& u, float2 centre) {
     uint hw = history.get_width(), hh = history.get_height();
-    return history.sample(bilinear, centre * u.cs_more.xy / 8.0 / float2(hw, hh), level(0)).xy * u.cs_extra.y;
+    return history.sample(bilinear, centre * u.cs_more.xy / u.cs_more.z / float2(hw, hh), level(0)).xy * u.cs_extra.y;
 }
 
 kernel void cs_motion(constant Cs& u [[buffer(0)]],
@@ -165,8 +168,9 @@ kernel void cs_motion(constant Cs& u [[buffer(0)]],
     uint tid = uint(tl.y) * 8 + uint(tl.x);
 
     float2 texel = 1.0 / u.cs_size.zw;
-    float2 origin = (float2(gid) * 8.0 + 0.5) * texel;
-    float2 centre = (float2(gid) * 8.0 + 4.0) * texel;
+    float block = u.cs_more.z;
+    float2 origin = (float2(gid) * block + 0.5) * texel;
+    float2 centre = origin + (block - 1.0) * 0.5 * texel;
     float lambda = u.cs_search.z;
     bool use_history = u.cs_extra.z > 0.5;
     float cost = 1e9, sad = 1e9;
@@ -218,10 +222,22 @@ kernel void cs_motion(constant Cs& u [[buffer(0)]],
     }
     argmin(tid, cost, sad, best, gs_cost, gs_sad, gs_v);
     if (u.cs_extra.x > 0.5) {
-        // Half-texel refine on the finest level.
+        // Sub-texel refine on the finest level: today's half-texel ring. Fine motion (cs_more.w)
+        // adds a quarter-texel ring before it (#298): scrolling text, slow pans and particles get
+        // their own sub-texel vectors.
         float2 around = gs_v[0];
         cost = gs_cost[0]; sad = gs_sad[0]; best = around;
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (u.cs_more.w > 0.5) {
+            constexpr float2 ring[8] = { float2(1, 0), float2(1, 1), float2(0, 1), float2(-1, 1), float2(-1, 0), float2(-1, -1), float2(0, -1), float2(1, -1) };
+            if (tid < 8) {
+                keep(cost, sad, best, around + ring[tid] * texel * 0.25, origin, texel, pred, lambda, lum_a, lum_b);
+            }
+            argmin(tid, cost, sad, best, gs_cost, gs_sad, gs_v);
+            around = gs_v[0];
+            cost = gs_cost[0]; sad = gs_sad[0]; best = around;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
         if (tid < 9 && tid != 4) {
             keep(cost, sad, best, around + float2(int(tid) % 3 - 1, int(tid) / 3 - 1) * texel * 0.5, origin, texel, pred, lambda, lum_a, lum_b);
         }
@@ -293,8 +309,28 @@ kernel void cs_select(constant Cs& u [[buffer(0)]],
     float2 texel = 1.0 / u.cs_size.xy;
     float2 x = (float2(pix) + 0.5) * texel;
     uint fw = parent.get_width(), fh = parent.get_height();
-    float2 v = parent.sample(bilinear, (float2(pix) + 0.5) / 8.0 / float2(fw, fh), level(0)).xy;
+    float2 v = parent.sample(bilinear, (float2(pix) + 0.5) / u.cs_more.z / float2(fw, fh), level(0)).xy;
     out_flow.write(float4(v, pixel_cost(lum_a, lum_b, x, v, texel), pixel_cost(lum_a, lum_b, x, 0.0, texel)), uint2(pix));
+}
+
+// Fine motion's verification mask (#298): per half-res pixel, how well the field agrees with
+// itself across the pair — the cheap stand-in for the forward-backward check (Sundaram, Brox,
+// Keutzer, ECCV 2010) that one field allows. Motion is locally rigid, so the vector at a pixel's
+// landing site x + v must agree with the pixel's own; where it doesn't (an occlusion edge, or a
+// wrong vector), the blend's warp weight drops. Two texels of disagreement still count as
+// consistent; twelve, and the pixel doesn't warp.
+kernel void cs_verify(constant Cs& u [[buffer(0)]],
+                      texture2d<float> parent [[texture(3)]],
+                      texture2d<float, access::write> out_lum [[texture(5)]],
+                      ushort2 tg [[threadgroup_position_in_grid]],
+                      ushort2 tl [[thread_position_in_threadgroup]]) {
+    uint3 id = uint3(uint2(tg) * 8 + uint2(tl), 0);
+    if (any(id.xy >= uint2(u.cs_size.xy))) return;
+    float2 texel = 1.0 / u.cs_size.xy;
+    float2 v = parent.read(id.xy).xy;
+    int2 q = clamp(int2((float2(id.xy) + 0.5) + v * u.cs_size.xy), int2(0, 0), int2(u.cs_size.xy) - 1);
+    float err = length((v - parent.read(uint2(q)).xy) / texel);
+    out_lum.write(float4(1.0 - saturate((err - 2.0) / 10.0)), id.xy);
 }
 
 // A new game frame's planes into xReveal's own copies, texel for texel. A render pass rather than a

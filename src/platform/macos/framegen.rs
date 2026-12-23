@@ -9,9 +9,10 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
 use objc2_metal::{
-    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLDevice, MTLLibrary, MTLPipelineOption, MTLTileRenderPipelineDescriptor,
-    MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLSize, MTLStorageMode, MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLDevice, MTLLibrary, MTLOrigin, MTLPipelineOption,
+    MTLResourceOptions, MTLTileRenderPipelineDescriptor, MTLLoadAction, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassDescriptor, MTLRenderPipelineDescriptor, MTLRenderPipelineState, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureUsage, MTLViewport,
 };
 
 use super::{Texture, VideoPass};
@@ -21,6 +22,150 @@ const SHADER: &str = include_str!("framegen.metal");
 /// The pyramid's levels. Five, so the coarsest search (±8 texels at 1/32 size, ±256 px of the
 /// source) covers a fast camera spin; with four it locked onto a repeating pattern instead (#265).
 pub(super) const LEVELS: usize = 5;
+
+/// The Quality candidate this build runs (#302's prototype): today's Flow, the motion-guarded
+/// blend, or Fine motion. `XREVEAL_FG_TIER` picks it (`blend`, `flow`, `fine`; Flow when unset) —
+/// the prototype's switch, until #303's build makes it a drawer setting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tier {
+    /// Blend: no motion search. The pre-pass shrinks to the stats kernel; every in-between frame
+    /// is the guards and `lerp(A, B, t)` (the blend mode's no-field path, `gen.y < 0.5`).
+    Blend,
+    /// Flow: today's 8×8 block matching, unchanged — the default.
+    Flow,
+    /// Fine motion: the finest level's blocks (full 8×8 SAD patch), a quarter-texel refine
+    /// ring, and the verification mask multiplying the warp weight (#298, §5).
+    Fine,
+}
+
+impl From<crate::setup::Quality> for Tier {
+    fn from(quality: crate::setup::Quality) -> Self {
+        match quality {
+            crate::setup::Quality::Blend => Tier::Blend,
+            crate::setup::Quality::Flow => Tier::Flow,
+            crate::setup::Quality::Fine => Tier::Fine,
+        }
+    }
+}
+
+/// The tier the video thread runs: the shared Quality, unless the developer override says
+/// otherwise.
+pub(super) fn tier_for(quality: crate::setup::Quality) -> Tier {
+    match std::env::var("XREVEAL_FG_TIER").ok().as_deref() {
+        Some("blend") => Tier::Blend,
+        Some("fine") => Tier::Fine,
+        Some("flow") => Tier::Flow,
+        _ => quality.into(),
+    }
+}
+
+/// Fine motion's finest-level block side, in half-res texels. 4×4 blocks with the full 8×8 SAD
+/// patch measured best on the PC (#302); the M3 runs 8×8 first — #298's prediction for holding
+/// 120 Hz — and #307's check 7 decides whether that stands or the PC's 4×4 fits. Both sizes run
+/// the quarter-texel ring and the verification mask; the uniforms drive the size, so switching
+/// needs no shader variants. `XREVEAL_FG_FINE_BLOCK=4|8` overrides it for the measurement.
+pub(super) fn fine_block() -> f32 {
+    #[cfg(target_os = "macos")]
+    const DEFAULT: f32 = 8.0;
+    #[cfg(target_os = "windows")]
+    const DEFAULT: f32 = 4.0;
+    match std::env::var("XREVEAL_FG_FINE_BLOCK").ok().and_then(|v| v.parse::<f32>().ok()) {
+        Some(v) if v == 4.0 || v == 8.0 => v,
+        _ => DEFAULT,
+    }
+}
+
+/// The Fine-motion budget (§4): the fine pre-pass's median per game frame at 1080p, over which
+/// the Quality chip hides and the session falls back to Flow. The PC's rig measured 2.99 ms
+/// worst case all-moving (#302) and 0.97 ms on the reel's mixed content; 2.5 ms of budget
+/// leaves the blend and the presentation their room inside 20%.
+pub(super) const FINE_BUDGET_MS: f64 = 2.5;
+
+/// Whether the probe's answer keeps Fine offered: within budget, or no answer at all — a probe
+/// that couldn't run says nothing about the machine, so it never hides Fine (as documented).
+/// The same rule as Windows' (#308).
+pub(super) fn fine_offered(fine_ms: Option<f64>) -> bool {
+    fine_ms.is_none_or(|ms| ms <= FINE_BUDGET_MS)
+}
+
+/// The one-shot Fine-motion probe (§4, #303): 24 timed pairs of the fine pre-pass at 1080p on
+/// the real device, each pair the command buffer's own GPU start→end interval, median per pair.
+/// Runs once, while Frame generation is still finding its cadence, so the frames it would have
+/// generated don't matter yet. `None` on any failure — Fine then stays offered.
+pub(super) fn probe_fine(device: &ProtocolObject<dyn MTLDevice>, queue: &ProtocolObject<dyn MTLCommandQueue>, sh: &Shaders) -> Option<f64> {
+    let (w, h) = (1920u32, 1080u32);
+    let sized = Sized::new(device, w, h, Tier::Fine).ok()?;
+    // Content the search can chew on; its cost doesn't depend on what it finds. The planes go
+    // in through a buffer blit — the pre-pass reads them as it reads the card's.
+    let luma: Vec<u8> = (0..h as usize).flat_map(|row| std::iter::repeat_n((row * 7 % 235) as u8, w as usize)).collect();
+    let chroma = vec![128u8; (w * h / 2) as usize];
+    let y = bytes_texture(device, queue, w, h, MTLPixelFormat::R8Unorm, &luma)?;
+    let uv = bytes_texture(device, queue, w / 2, h / 2, MTLPixelFormat::RG8Unorm, &chroma)?;
+    let info = FrameInfo { width: w, height: h, layout: Layout::Nv12, os_squeezed: false };
+
+    // Eight pairs warm the shaders up untimed; the median of the next 24 is the machine's number.
+    let mut times = Vec::with_capacity(24);
+    for pair in 0..32 {
+        let lum_b = pair % 2;
+        let command_buffer = queue.commandBuffer().ok_or("no probe command buffer").ok()?;
+        let field = pair % 2;
+        pre_pass(sh, &command_buffer, &sized, lum_b, [&y, &uv], info, Some((1 - lum_b, true)), field, Tier::Fine).ok()?;
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        if pair >= 8 {
+            times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0);
+        }
+    }
+    times.sort_by(|a, b| a.total_cmp(b));
+    Some(times[times.len() / 2])
+}
+
+/// One private texture filled with `bytes` through a buffer blit, the way the pre-pass reads it.
+fn bytes_texture(
+    device: &ProtocolObject<dyn MTLDevice>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    w: u32,
+    h: u32,
+    format: MTLPixelFormat,
+    bytes: &[u8],
+) -> Option<Retained<ProtocolObject<dyn MTLTexture>>> {
+    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w as usize, h as usize, false) };
+    desc.setUsage(MTLTextureUsage::ShaderRead);
+    desc.setStorageMode(MTLStorageMode::Private);
+    let texture = device.newTextureWithDescriptor(&desc)?;
+    let row = w as usize * format_bytes(format);
+    // SAFETY: the buffer copies from `bytes`, which outlives the call.
+    let buffer = unsafe { device.newBufferWithBytes_length_options(NonNull::new_unchecked(bytes.as_ptr() as *mut std::ffi::c_void), bytes.len(), MTLResourceOptions(MTLResourceOptions::StorageModeShared.0))? };
+    let command_buffer = queue.commandBuffer()?;
+    let blit = command_buffer.blitCommandEncoder()?;
+    unsafe {
+        use objc2_metal::MTLBlitCommandEncoder as _;
+        blit.copyFromBuffer_sourceOffset_sourceBytesPerRow_sourceBytesPerImage_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
+            &buffer,
+            0,
+            row,
+            row * h as usize,
+            MTLSize { width: w as usize, height: h as usize, depth: 1 },
+            &texture,
+            0,
+            0,
+            MTLOrigin { x: 0, y: 0, z: 0 },
+        );
+    }
+    blit.endEncoding();
+    command_buffer.commit();
+    command_buffer.waitUntilCompleted();
+    Some(texture)
+}
+
+/// Bytes per pixel for the probe's two formats.
+fn format_bytes(format: MTLPixelFormat) -> usize {
+    match format {
+        MTLPixelFormat::R8Unorm => 1,
+        MTLPixelFormat::RG8Unorm => 2,
+        _ => 0,
+    }
+}
 
 /// One pre-pass kernel as a tile pipeline: its threads per threadgroup (the HLSL's `numthreads`) and
 /// the threadgroup memory it declares, in bytes, by index.
@@ -39,6 +184,8 @@ pub(super) struct Shaders {
     motion: Pipeline,
     median: Pipeline,
     select: Pipeline,
+    /// Fine motion's verification kernel (#298).
+    verify: Pipeline,
     blend: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
     /// Plane copies into R8, RG8 and RGBA8 textures.
     copy: [(MTLPixelFormat, Retained<ProtocolObject<dyn MTLRenderPipelineState>>); 3],
@@ -89,6 +236,7 @@ impl Shaders {
             motion: tile("cs_motion", (8, 8), &[64 * 4, 64 * 4, 64 * 8])?,
             median: tile("cs_median", (8, 8), &[])?,
             select: tile("cs_select", (8, 8), &[])?,
+            verify: tile("cs_verify", (8, 8), &[])?,
             blend,
             copy,
         })
@@ -111,23 +259,27 @@ fn tex(device: &ProtocolObject<dyn MTLDevice>, w: u32, h: u32, format: MTLPixelF
     Ok(Tex { texture, w, h })
 }
 
-/// The pre-pass's textures for one source size.
+/// The pre-pass's textures for one source size and tier.
 pub(super) struct Sized {
     pub(super) key: (u32, u32),
     /// Half-res luma pyramids: A's and B's, swapped on each new game frame.
     lum: [[Tex; LEVELS]; 2],
-    /// Scratch: one block field per level.
-    flow: [Tex; LEVELS],
+    /// Scratch: one block field per level. None on Blend (no motion search).
+    flow: Option<[Tex; LEVELS]>,
     /// This pair's block field after the median, and last pair's (a candidate for this one).
-    block: [Tex; 2],
-    /// A pair's per-pixel field, at half res, and its mean A, mean B, mean |A − B| and mean block
-    /// residual: two of each, so the next pair's pre-pass can run while this pair still draws.
-    dense: [Tex; 2],
+    block: Option<[Tex; 2]>,
+    /// A pair's per-pixel field, at half res: two of each, so the next pair's pre-pass can run
+    /// while this pair still draws.
+    dense: Option<[Tex; 2]>,
+    /// Fine motion's verification mask, at half res.
+    verify: Option<Tex>,
+    /// Mean A, mean B, mean |A − B| and mean block residual: two of each, so the next pair's
+    /// pre-pass can run while this pair still draws.
     global: [Tex; 2],
 }
 
 impl Sized {
-    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, w: u32, h: u32) -> Result<Self, String> {
+    pub(super) fn new(device: &ProtocolObject<dyn MTLDevice>, w: u32, h: u32, tier: Tier) -> Result<Self, String> {
         let mut sizes = [(0u32, 0u32); LEVELS];
         let (mut lw, mut lh) = (w.div_ceil(2), h.div_ceil(2));
         for size in sizes.iter_mut() {
@@ -141,13 +293,32 @@ impl Sized {
         };
         let luma = |w, h| tex(device, w, h, MTLPixelFormat::R8Unorm);
         let field = |w, h| tex(device, w, h, MTLPixelFormat::RGBA16Float);
-        let (bw, bh) = (sizes[0].0.div_ceil(8), sizes[0].1.div_ceil(8));
+        let (flow, block, dense, verify) = match tier {
+            Tier::Blend => (None, None, None, None),
+            tier => {
+                // The finest level's block grid: Fine motion's block size (`fine_block`), 8×8 otherwise.
+                let at = |lw: u32, lh: u32, k: usize| {
+                    if tier == Tier::Fine && k == 0 {
+                        (lw.div_ceil(fine_block() as u32), lh.div_ceil(fine_block() as u32))
+                    } else {
+                        (lw.div_ceil(8), lh.div_ceil(8))
+                    }
+                };
+                let flow = sizes.iter().enumerate().map(|(k, &(lw, lh))| at(lw, lh, k)).map(|(fw, fh)| field(fw, fh)).collect::<Result<Vec<_>, _>>()?;
+                let flow = flow.try_into().ok().expect("LEVELS");
+                let (bw, bh) = at(sizes[0].0, sizes[0].1, 0);
+                let dense = [field(sizes[0].0, sizes[0].1)?, field(sizes[0].0, sizes[0].1)?];
+                let verify = (tier == Tier::Fine).then(|| tex(device, sizes[0].0, sizes[0].1, MTLPixelFormat::R8Unorm)).transpose()?;
+                (Some(flow), Some([field(bw, bh)?, field(bw, bh)?]), Some(dense), verify)
+            }
+        };
         Ok(Self {
             key: (w, h),
             lum: [levels(&luma)?, levels(&luma)?],
-            flow: levels(&|w: u32, h: u32| field(w.div_ceil(8), h.div_ceil(8)))?,
-            block: [field(bw, bh)?, field(bw, bh)?],
-            dense: [field(sizes[0].0, sizes[0].1)?, field(sizes[0].0, sizes[0].1)?],
+            flow,
+            block,
+            dense,
+            verify,
             global: [tex(device, 1, 1, MTLPixelFormat::RGBA32Float)?, tex(device, 1, 1, MTLPixelFormat::RGBA32Float)?],
         })
     }
@@ -178,6 +349,7 @@ pub(super) fn pre_pass(
     info: FrameInfo,
     pair: Option<(usize, bool)>,
     field: usize,
+    tier: Tier,
 ) -> Result<bool, String> {
     let (lb, la) = (&sized.lum[lum_b], &sized.lum[1 - lum_b]);
     let l0 = [lb[0].w as f32, lb[0].h as f32, 0.0, 0.0];
@@ -199,44 +371,76 @@ pub(super) fn pre_pass(
         let size = [lb[k].w as f32, lb[k].h as f32, lb[k - 1].w as f32, lb[k - 1].h as f32];
         dispatch(command_buffer, &sh.luma_down, [size, [0.0; 4], [0.0; 4], [0.0; 4]], &[(LUM_B, &*lb[k - 1].texture)], (OUT_LUM, &lb[k]), (lb[k].w.div_ceil(8), lb[k].h.div_ceil(8)))?;
     }
+    let top = LEVELS - 1;
+    if tier == Tier::Blend {
+        // The guards' stats only (no residual wanted): the blend mode cross-fades.
+        dispatch(
+            command_buffer,
+            &sh.global,
+            [[1.0, 1.0, lb[top].w as f32, lb[top].h as f32], [0.0; 4], [0.0; 4], [0.0; 4]],
+            &[(LUM_A, &*la[top].texture), (LUM_B, &*lb[top].texture)],
+            (OUT_GLOBAL, &sized.global[field]),
+            (1, 1),
+        )?;
+        return Ok(false);
+    }
     let Some((last, has_last)) = pair else { return Ok(false) };
-    // Coarse to fine, two-way block matching, with last pair's field as a candidate.
-    let history = has_last.then_some(&sized.block[last]);
+    let (flow, block, dense) = (
+        sized.flow.as_ref().expect("made for this tier"),
+        sized.block.as_ref().expect("made for this tier"),
+        sized.dense.as_ref().expect("made for this tier"),
+    );
+    let fine = tier == Tier::Fine;
+    // Coarse to fine, two-way block matching, with last pair's field as a candidate. Fine motion's
+    // finest level: 4×4 blocks (full 8×8 SAD patch) and the quarter-texel refine ring (#298).
+    let history = has_last.then_some(&block[last]);
     // A texture for the slots a pass doesn't read (the coarsest level has no parent, and there may
     // be no history): the dense field, which the motion search never touches.
-    let unused = &*sized.dense[field].texture;
+    let unused = &*dense[field].texture;
     for k in (0..LEVELS).rev() {
         let coarsest = k == LEVELS - 1;
-        let f = &sized.flow[k];
+        let f = &flow[k];
         let size = [f.w as f32, f.h as f32, lb[k].w as f32, lb[k].h as f32];
         let search = if coarsest { [8.0, 1.0, 0.0005, 0.9] } else { [2.0, 0.0, 0.002, 0.9] };
         let extra = [if k == 0 { 1.0 } else { 0.0 }, 1.0, history.is_some() as u8 as f32, 0.0];
+        let more = [l0[0], l0[1], if fine && k == 0 { fine_block() } else { 8.0 }, if fine && k == 0 { 1.0 } else { 0.0 }];
         let inputs = [
             (LUM_A, &*la[k].texture),
             (LUM_B, &*lb[k].texture),
-            (PARENT, if coarsest { unused } else { &*sized.flow[k + 1].texture }),
+            (PARENT, if coarsest { unused } else { &*flow[k + 1].texture }),
             (HISTORY, history.map_or(unused, |h| &*h.texture)),
         ];
-        dispatch(command_buffer, &sh.motion, [size, search, extra, l0], &inputs, (OUT_FLOW, f), (f.w, f.h))?;
+        dispatch(command_buffer, &sh.motion, [size, search, extra, more], &inputs, (OUT_FLOW, f), (f.w, f.h))?;
     }
-    let out = &sized.block[1 - last];
+    let out = &block[1 - last];
     dispatch(
         command_buffer,
         &sh.median,
         [[out.w as f32, out.h as f32, out.w as f32, out.h as f32], [0.0; 4], [0.0; 4], [0.0; 4]],
-        &[(PARENT, &*sized.flow[0].texture)],
+        &[(PARENT, &*flow[0].texture)],
         (OUT_FLOW, out),
         (out.w.div_ceil(8), out.h.div_ceil(8)),
     )?;
+    let more = [l0[0], l0[1], if fine { fine_block() } else { 8.0 }, if fine { 1.0 } else { 0.0 }];
     dispatch(
         command_buffer,
         &sh.select,
-        [[la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+        [[la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], more],
         &[(LUM_A, &*la[0].texture), (LUM_B, &*lb[0].texture), (PARENT, &*out.texture)],
-        (OUT_FLOW, &sized.dense[field]),
+        (OUT_FLOW, &dense[field]),
         (la[0].w.div_ceil(8), la[0].h.div_ceil(8)),
     )?;
-    let top = LEVELS - 1;
+    if let Some(mask) = sized.verify.as_ref() {
+        // Fine motion's verification mask, from the dense field.
+        dispatch(
+            command_buffer,
+            &sh.verify,
+            [[la[0].w as f32, la[0].h as f32, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+            &[(PARENT, &*dense[field].texture)],
+            (OUT_LUM, mask),
+            (la[0].w.div_ceil(8), la[0].h.div_ceil(8)),
+        )?;
+    }
     dispatch(
         command_buffer,
         &sh.global,
@@ -305,6 +509,7 @@ pub(super) fn blend(
     field: usize,
     phase: f64,
     flow_valid: bool,
+    tier: Tier,
 ) -> Result<(), String> {
     let pass = MTLRenderPassDescriptor::new();
     let attachment = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
@@ -315,11 +520,24 @@ pub(super) fn blend(
 
     let encoder = command_buffer.renderCommandEncoderWithDescriptor(&pass).ok_or("no render encoder")?;
     let vp = plan.viewport;
-    let params = [phase as f32, flow_valid as u8 as f32, 0.0, 0.0];
+    let dense = sized.dense.as_ref();
+    let mask = if tier == Tier::Fine { sized.verify.as_ref().map(|m| &*m.texture) } else { None };
+    let verify = mask.is_some() && flow_valid;
+    let params = [phase as f32, flow_valid as u8 as f32, verify as u8 as f32, 0.0];
     encoder.setRenderPipelineState(&sh.blend);
     encoder.setViewport(MTLViewport { originX: vp.x, originY: vp.y, width: vp.width, height: vp.height, znear: 0.0, zfar: 1.0 });
     unsafe {
-        let textures: [&ProtocolObject<dyn MTLTexture>; 6] = [b[0], b[1], a[0], a[1], &*sized.dense[field].texture, &*sized.global[field].texture];
+        // The verify slot takes the mask when Fine has one; otherwise the global stats texture
+        // stands in (the shader samples it only when the mask is live).
+        let textures: [&ProtocolObject<dyn MTLTexture>; 7] = [
+            b[0],
+            b[1],
+            a[0],
+            a[1],
+            dense.map_or(&*sized.global[field].texture, |d| &*d[field].texture),
+            &*sized.global[field].texture,
+            mask.unwrap_or(&*sized.global[field].texture),
+        ];
         for (slot, texture) in textures.into_iter().enumerate() {
             encoder.setFragmentTexture_atIndex(Some(texture), slot);
         }
@@ -351,6 +569,18 @@ pub(super) fn copy(sh: &Shaders, command_buffer: &CommandBuffer, from: &Protocol
     }
     encoder.endEncoding();
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_that_could_not_run_keeps_fine_offered() {
+        assert!(fine_offered(None), "no answer says nothing about the machine");
+        assert!(fine_offered(Some(FINE_BUDGET_MS)));
+        assert!(!fine_offered(Some(FINE_BUDGET_MS + 0.01)));
+    }
 }
 
 #[cfg(test)]
@@ -438,18 +668,23 @@ mod gpu_tests {
         plan: Plan,
         sized: Sized,
         out: Texture,
+        tier: Tier,
     }
 
     fn setup() -> Rig {
+        setup_tier(Tier::Flow)
+    }
+
+    fn setup_tier(tier: Tier) -> Rig {
         let device = device();
         let pass = VideoPass::new(&device).unwrap();
         let shaders = Shaders::new(&device, &pass).expect("Frame generation's shaders compile");
         let info = FrameInfo { width: W, height: H, layout: Layout::Nv12, os_squeezed: false };
         let settings = PictureSettings { target_ratio: TargetRatio(W as f64 / H as f64), ..Default::default() };
         let plan = picture::plan(info, &settings, (W as f64, H as f64));
-        let sized = Sized::new(&device, W, H).unwrap();
+        let sized = Sized::new(&device, W, H, tier).unwrap();
         let out = target(&device);
-        Rig { device, shaders, pass, info, plan, sized, out }
+        Rig { device, shaders, pass, info, plan, sized, out, tier }
     }
 
     impl Rig {
@@ -466,7 +701,7 @@ mod gpu_tests {
 
         fn pre_into(&self, lum_b: usize, b: &Planes, pair: Option<(usize, bool)>, field: usize) -> bool {
             let command_buffer = self.pass.queue.commandBuffer().expect("command buffer");
-            let made = pre_pass(&self.shaders, &command_buffer, &self.sized, lum_b, [&b[0], &b[1]], self.info, pair, field).unwrap();
+            let made = pre_pass(&self.shaders, &command_buffer, &self.sized, lum_b, [&b[0], &b[1]], self.info, pair, field, self.tier).unwrap();
             command_buffer.commit();
             command_buffer.waitUntilCompleted();
             made
@@ -478,31 +713,52 @@ mod gpu_tests {
 
         fn at_from(&self, a: &Planes, b: &Planes, field: usize, phase: f64, flow: bool) -> Vec<f32> {
             let command_buffer = self.pass.queue.commandBuffer().expect("command buffer");
-            blend(&self.shaders, &self.pass, &command_buffer, &self.out, &self.plan, [&a[0], &a[1]], [&b[0], &b[1]], &self.sized, field, phase, flow).unwrap();
+            blend(&self.shaders, &self.pass, &command_buffer, &self.out, &self.plan, [&a[0], &a[1]], [&b[0], &b[1]], &self.sized, field, phase, flow, self.tier).unwrap();
             finish(&self.device, &command_buffer, &self.out)
         }
     }
 
     #[test]
     fn a_moving_patch_comes_out_halfway_and_the_ends_are_the_real_frames() {
-        let rig = setup();
-        let (a, b, middle) = (planes(&rig.device, &picture(80)), planes(&rig.device, &picture(88)), planes(&rig.device, &picture(84)));
-        let (real_a, real_b, real_middle) = (rig.today(&a), rig.today(&b), rig.today(&middle));
+        // Both motion tiers: today's Flow, and Fine motion (#298's checklist, item 4).
+        for tier in [Tier::Flow, Tier::Fine] {
+            let rig = setup_tier(tier);
+            let (a, b, middle) = (planes(&rig.device, &picture(80)), planes(&rig.device, &picture(88)), planes(&rig.device, &picture(84)));
+            let (real_a, real_b, real_middle) = (rig.today(&a), rig.today(&b), rig.today(&middle));
 
-        // The pyramid of A, then that of B with the field from A to B.
-        assert!(!rig.pre(0, &a, None), "one frame: no field");
-        assert!(rig.pre(1, &b, Some((0, false))));
-        assert!(mean_diff(&rig.at(&a, &b, 1.0, true), &real_b) < 0.01, "phase 1 is B, exactly as with it Off");
-        assert!(mean_diff(&rig.at(&a, &b, 0.0, true), &real_a) < 0.01, "phase 0 is A");
-        let flow = rig.at(&a, &b, 0.5, true);
-        let plain = rig.at(&a, &b, 0.5, false);
-        let (flow_error, blend_error) = (mean_diff(&flow, &real_middle), mean_diff(&plain, &real_middle));
-        eprintln!("moving patch: {flow_error:.2} levels off, a plain blend {blend_error:.2}");
-        assert!(flow_error < blend_error * 0.35, "halfway along the motion: {flow_error:.2} levels off, a plain blend {blend_error:.2}");
-        // The HUD bar doesn't move.
-        let hud: f32 = (2..10).map(|row| (flow[row * W as usize + 60] - real_middle[row * W as usize + 60]).abs()).sum();
-        eprintln!("hud: {hud}");
-        assert!(hud < 8.0, "{hud}");
+            // The pyramid of A, then that of B with the field from A to B.
+            assert!(!rig.pre(0, &a, None), "{tier:?}: one frame: no field");
+            assert!(rig.pre(1, &b, Some((0, false))));
+            assert!(mean_diff(&rig.at(&a, &b, 1.0, true), &real_b) < 0.01, "{tier:?}: phase 1 is B, exactly as with it Off");
+            assert!(mean_diff(&rig.at(&a, &b, 0.0, true), &real_a) < 0.01, "{tier:?}: phase 0 is A");
+            let flow = rig.at(&a, &b, 0.5, true);
+            let plain = rig.at(&a, &b, 0.5, false);
+            let (flow_error, blend_error) = (mean_diff(&flow, &real_middle), mean_diff(&plain, &real_middle));
+            eprintln!("{tier:?} moving patch: {flow_error:.2} levels off, a plain blend {blend_error:.2}");
+            assert!(flow_error < blend_error * 0.35, "{tier:?}: halfway along the motion: {flow_error:.2} levels off, a plain blend {blend_error:.2}");
+            // The HUD bar doesn't move.
+            let hud: f32 = (2..10).map(|row| (flow[row * W as usize + 60] - real_middle[row * W as usize + 60]).abs()).sum();
+            eprintln!("{tier:?} hud: {hud}");
+            assert!(hud < 8.0, "{tier:?}: {hud}");
+        }
+    }
+
+    #[test]
+    fn the_blend_tier_crossfades_and_keeps_the_hud_exact() {
+        let rig = setup_tier(Tier::Blend);
+        let (a, b, middle) = (planes(&rig.device, &picture(80)), planes(&rig.device, &picture(88)), planes(&rig.device, &picture(84)));
+        let (real_b, real_middle) = (rig.today(&b), rig.today(&middle));
+        assert!(!rig.pre(0, &a, None));
+        assert!(!rig.pre(1, &b, Some((0, false))), "blend makes no field");
+        assert!(mean_diff(&rig.at(&a, &b, 1.0, false), &real_b) < 0.01, "phase 1 is B");
+        let mid = rig.at(&a, &b, 0.5, false);
+        // A cross-fade is off the true middle on a moving patch (its double image is the tier's
+        // whole point): the guards leave it there.
+        let blend_error = mean_diff(&mid, &real_middle);
+        assert!(blend_error > 1.0, "a cross-fade of an 8 px move isn't exact: {blend_error:.2}");
+        // The HUD is identical in A and B, so the blend of it is the pixel.
+        let hud: f32 = (2..10).map(|row| (mid[row * W as usize + 60] - real_middle[row * W as usize + 60]).abs()).sum();
+        assert!(hud < 1.0, "{hud}");
     }
 
     #[test]
@@ -550,17 +806,19 @@ mod gpu_tests {
     fn a_busy_pan_behind_a_moving_patch_doesnt_tear() {
         // #265: on a busy texture single pixels matched by chance and were left unwarped,
         // and per-pixel vector choices broke the patch's edges into fragments.
-        let rig = setup();
-        let (a, b, middle) = (planes(&rig.device, &busy(0, 80)), planes(&rig.device, &busy(-6, 82)), planes(&rig.device, &busy(-3, 81)));
-        let real_middle = rig.today(&middle);
-        rig.pre(0, &a, None);
-        assert!(rig.pre(1, &b, Some((0, false))));
-        let flow = rig.at(&a, &b, 0.5, true);
-        let plain = rig.at(&a, &b, 0.5, false);
-        let flow_torn = torn(&flow, &real_middle, &plain);
-        eprintln!("busy pan: {flow_torn} torn pixels");
-        // 24 with the old per-pixel choices and still test, 1 now.
-        assert!(flow_torn < 8, "{flow_torn} torn pixels");
+        for tier in [Tier::Flow, Tier::Fine] {
+            let rig = setup_tier(tier);
+            let (a, b, middle) = (planes(&rig.device, &busy(0, 80)), planes(&rig.device, &busy(-6, 82)), planes(&rig.device, &busy(-3, 81)));
+            let real_middle = rig.today(&middle);
+            rig.pre(0, &a, None);
+            assert!(rig.pre(1, &b, Some((0, false))));
+            let flow = rig.at(&a, &b, 0.5, true);
+            let plain = rig.at(&a, &b, 0.5, false);
+            let flow_torn = torn(&flow, &real_middle, &plain);
+            eprintln!("{tier:?} busy pan: {flow_torn} torn pixels");
+            // 24 with the old per-pixel choices and still test, 1 now.
+            assert!(flow_torn < 8, "{tier:?}: {flow_torn} torn pixels");
+        }
     }
 
     /// NV12 planes: a flat wall, a textured floor below it, and a thin textured post (8 px wide)
@@ -581,18 +839,20 @@ mod gpu_tests {
     fn a_thin_post_panning_across_a_flat_wall_isnt_dropped() {
         // #265: where the post is halfway, the flat wall is flat in A and in B alike, and it was
         // judged still and left unwarped: the post vanished from the in-between frame.
-        let rig = setup();
-        let (a, b, middle) = (planes(&rig.device, &post(100)), planes(&rig.device, &post(124)), planes(&rig.device, &post(112)));
-        let real_middle = rig.today(&middle);
-        rig.pre(0, &a, None);
-        rig.pre(1, &b, Some((0, false)));
-        let flow = rig.at(&a, &b, 0.5, true);
-        // The post's middle position, on the wall, away from its edges.
-        let missing = (20..90usize).flat_map(|row| (113..119usize).map(move |col| row * W as usize + col)).filter(|i| (flow[*i] - real_middle[*i]).abs() > 48.0).count();
-        eprintln!("thin post: {missing} of 420 post pixels missing");
-        // All 420 went with the old still test, and 204 with a 5x5 median of the blocks, which
-        // outvotes a post narrower than a block; 120 now. The rest cross-fade on this tiny picture.
-        assert!(missing < 200, "{missing} of 420 post pixels missing halfway");
+        for tier in [Tier::Flow, Tier::Fine] {
+            let rig = setup_tier(tier);
+            let (a, b, middle) = (planes(&rig.device, &post(100)), planes(&rig.device, &post(124)), planes(&rig.device, &post(112)));
+            let real_middle = rig.today(&middle);
+            rig.pre(0, &a, None);
+            rig.pre(1, &b, Some((0, false)));
+            let flow = rig.at(&a, &b, 0.5, true);
+            // The post's middle position, on the wall, away from its edges.
+            let missing = (20..90usize).flat_map(|row| (113..119usize).map(move |col| row * W as usize + col)).filter(|i| (flow[*i] - real_middle[*i]).abs() > 48.0).count();
+            eprintln!("{tier:?} thin post: {missing} of 420 post pixels missing");
+            // All 420 went with the old still test, and 204 with a 5x5 median of the blocks, which
+            // outvotes a post narrower than a block; 120 now. The rest cross-fade on this tiny picture.
+            assert!(missing < 200, "{tier:?}: {missing} of 420 post pixels missing halfway");
+        }
     }
 
     #[test]
@@ -638,18 +898,23 @@ mod gpu_tests {
 
     #[test]
     fn a_scene_cut_shows_a_then_b() {
-        let rig = setup();
-        let dark = (vec![20u8; (W * H) as usize], vec![128u8; (W * H / 2) as usize]);
-        let (a, b) = (planes(&rig.device, &picture(80)), planes(&rig.device, &dark));
-        let (real_a, real_b) = (rig.today(&a), rig.today(&b));
-        rig.pre(0, &a, None);
-        rig.pre(1, &b, Some((0, false)));
-        assert!(mean_diff(&rig.at(&a, &b, 0.3, true), &real_a) < 0.01, "before the middle: A, no blend");
-        assert!(mean_diff(&rig.at(&a, &b, 0.7, true), &real_b) < 0.01, "after it: B");
+        // Every tier: the cut guard (Flow/Fine from the residual, Blend from the mean change alone)
+        // shows A, then B.
+        for tier in [Tier::Blend, Tier::Flow, Tier::Fine] {
+            let rig = setup_tier(tier);
+            let dark = (vec![20u8; (W * H) as usize], vec![128u8; (W * H / 2) as usize]);
+            let (a, b) = (planes(&rig.device, &picture(80)), planes(&rig.device, &dark));
+            let (real_a, real_b) = (rig.today(&a), rig.today(&b));
+            rig.pre(0, &a, None);
+            rig.pre(1, &b, Some((0, false)));
+            assert!(mean_diff(&rig.at(&a, &b, 0.3, tier != Tier::Blend), &real_a) < 0.01, "{tier:?}: before the middle: A, no blend");
+            assert!(mean_diff(&rig.at(&a, &b, 0.7, tier != Tier::Blend), &real_b) < 0.01, "{tier:?}: after it: B");
+        }
     }
 
-    /// GPU time at the real sizes: the pre-pass on a 1920×1080 NV12 pair, and the blend mode into
-    /// a 3024×1964 Retina drawable. Run by hand:
+    /// GPU time at the real sizes, per tier (#302's prototype): the pre-pass on a 1920×1080 NV12
+    /// pair, and the blend mode into a 3024×1964 Retina drawable, with the steady pre-pass share
+    /// at 30 and 60 fps content. The M3's hold-the-refresh check is #302's item 2. Run by hand:
     /// `cargo test --release -- --ignored framegen_gpu_time --nocapture`.
     #[test]
     #[ignore = "a measurement, not a check"]
@@ -664,45 +929,55 @@ mod gpu_tests {
             [texture(&device, MTLPixelFormat::R8Unorm, (w, h), &luma, 1), texture(&device, MTLPixelFormat::RG8Unorm, (w.div_ceil(2), h.div_ceil(2)), &chroma, 2)]
         };
         let (a, b) = (frame(0), frame(5));
-        let sized = Sized::new(&device, w as u32, h as u32).expect("sized");
         let info = FrameInfo { width: w as u32, height: h as u32, layout: Layout::Nv12, os_squeezed: false };
         let median = |mut times: Vec<f64>| {
             times.sort_by(f64::total_cmp);
             times[times.len() / 2]
         };
-        let run = |frame: &Planes, lum_b: usize, pair: Option<(usize, bool)>| {
-            let command_buffer = pass.queue.commandBuffer().expect("command buffer");
-            pre_pass(&shaders, &command_buffer, &sized, lum_b, [&frame[0], &frame[1]], info, pair, 0).expect("pre-pass");
-            command_buffer.commit();
-            command_buffer.waitUntilCompleted();
-            (command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0
-        };
-        run(&a, 0, None);
-        // Alternating pairs, as the video loop does: B's pyramid and the field's slot swap each time.
-        let mut times = Vec::new();
-        let (mut lum_b, mut block_cur) = (1usize, 0usize);
-        for n in 0..60 {
-            let frame = if n % 2 == 0 { &b } else { &a };
-            times.push(run(frame, lum_b, Some((block_cur, n > 0))));
-            lum_b = 1 - lum_b;
-            block_cur = 1 - block_cur;
-        }
-        eprintln!("pre-pass 1920x1080: GPU {:.2} ms median of 60", median(times));
-
         let (out_w, out_h) = (3024usize, 1964usize);
         let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(MTLPixelFormat::BGRA8Unorm, out_w, out_h, false) };
         desc.setUsage(MTLTextureUsage::RenderTarget);
         desc.setStorageMode(MTLStorageMode::Private);
         let target = device.newTextureWithDescriptor(&desc).expect("target");
         let plan = picture::plan(info, &PictureSettings::default(), (out_w as f64, out_h as f64));
-        let mut times = Vec::new();
-        for _ in 0..120 {
-            let command_buffer = pass.queue.commandBuffer().expect("command buffer");
-            blend(&shaders, &pass, &command_buffer, &target, &plan, [&a[0], &a[1]], [&b[0], &b[1]], &sized, 0, 0.5, true).expect("blend");
-            command_buffer.commit();
-            command_buffer.waitUntilCompleted();
-            times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0);
+        for tier in [Tier::Blend, Tier::Flow, Tier::Fine] {
+            let sized = Sized::new(&device, w as u32, h as u32, tier).expect("sized");
+            let flow_valid = tier != Tier::Blend;
+            let run = |frame: &Planes, lum_b: usize, pair: Option<(usize, bool)>| {
+                let command_buffer = pass.queue.commandBuffer().expect("command buffer");
+                pre_pass(&shaders, &command_buffer, &sized, lum_b, [&frame[0], &frame[1]], info, pair, 0, tier).expect("pre-pass");
+                command_buffer.commit();
+                command_buffer.waitUntilCompleted();
+                (command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0
+            };
+            run(&a, 0, None);
+            // Alternating pairs, as the video loop does: B's pyramid and the field's slot swap each time.
+            let mut times = Vec::new();
+            let (mut lum_b, mut block_cur) = (1usize, 0usize);
+            for n in 0..60 {
+                let frame = if n % 2 == 0 { &b } else { &a };
+                times.push(run(frame, lum_b, Some((block_cur, n > 0))));
+                lum_b = 1 - lum_b;
+                block_cur = 1 - block_cur;
+            }
+            let pre = median(times);
+            // ms of GPU per second of wall time, as a share of the GPU, at the game's rate.
+            eprintln!("pre-pass 1920x1080 {tier:?}: GPU {pre:.2} ms median of 60 | steady pre-pass ≈ {:.1}% at 30 fps, {:.1}% at 60", pre * 30.0 / 10.0, pre * 60.0 / 10.0);
+
+            let mut times = Vec::new();
+            for _ in 0..120 {
+                let command_buffer = pass.queue.commandBuffer().expect("command buffer");
+                blend(&shaders, &pass, &command_buffer, &target, &plan, [&a[0], &a[1]], [&b[0], &b[1]], &sized, 0, 0.5, flow_valid, tier).expect("blend");
+                command_buffer.commit();
+                command_buffer.waitUntilCompleted();
+                times.push((command_buffer.GPUEndTime() - command_buffer.GPUStartTime()) * 1000.0);
+            }
+            let blend = median(times);
+            eprintln!(
+                "blend {tier:?} into {out_w}x{out_h}: GPU {blend:.2} ms median of 120 | steady while On ≈ {:.1}% at 30 fps, {:.1}% at 60 (pre-pass + blend, of 16.7 ms)",
+                (pre * 30.0 + blend * 120.0) / 10.0,
+                (pre * 60.0 + blend * 120.0) / 10.0
+            );
         }
-        eprintln!("blend into {out_w}x{out_h}: GPU {:.2} ms median of 120", median(times));
     }
 }

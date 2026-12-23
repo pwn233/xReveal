@@ -26,7 +26,7 @@ pub use nav::bind_keys;
 
 use crate::audio::AudioModel;
 use crate::permission::{Access, Privacy};
-use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Look, StatsBox, ThemeChoice, WindowMode};
+use crate::setup::{Accent, BoxStyle, Corner, Density, DrawerSide, Engine, Look, Quality, StatsBox, ThemeChoice, WindowMode};
 use crate::source::{self, SourceIdentity, SourceInfo, VideoFormat};
 use crate::theme::{self, mono_family};
 use crate::video::picture::{Adjustments, Choice, ColourRange, ColourSpace, FillMode, PictureSettings, TargetRatio};
@@ -117,6 +117,16 @@ pub struct DrawerModel {
     pub frame_generation: bool,
     /// Its Target in fps (`None`: the refresh), and the refresh it last saw, for the warning.
     pub frame_generation_target: Option<u32>,
+    /// Its engine (#303) and — for xReveal's — how it makes the in-between frames.
+    pub frame_generation_engine: Engine,
+    /// The engines this machine is offered: xReveal's always, the vendor ones whose runtime
+    /// actually runs here (the Engine row hides with only one).
+    pub engine_offered: Vec<Engine>,
+    /// Why the FSR 3 engine is greyed (§2.3), straight from the probe.
+    pub fsr_unavailable: Option<&'static str>,
+    pub frame_generation_quality: Quality,
+    /// What the Fine-motion probe said (§4): `None` until probed, `Some(false)` hides the chip.
+    pub fine_motion: Option<bool>,
     pub frame_generation_refresh: Option<f64>,
     /// This OS can run it (macOS 14 and later; #265). Without it the row isn't shown.
     pub frame_generation_available: bool,
@@ -159,6 +169,11 @@ pub enum DrawerEvent {
     FrameGeneration(bool),
     /// Its **Target** changed: a rate in fps, or `None` for the refresh.
     FrameGenerationTarget(Option<u32>),
+    /// Frame generation's **Quality** changed (#303): how xReveal's engine makes the in-betweens.
+    FrameGenerationQuality(Quality),
+    /// Frame generation's **Engine** changed (#303): xReveal's own, or a vendor's whose runtime
+    /// runs here. A saved engine this machine can't run falls back for the session.
+    FrameGenerationEngine(Engine),
     /// **Check for updates** turned on or off (#145).
     CheckUpdates(bool),
     /// The update button asked to check now (#145).
@@ -797,6 +812,7 @@ impl SettingsDrawer {
     }
 
     /// Frame generation, On / Off, with a second hint line that follows what it's doing (§2.3).
+    /// While it's On, the Quality and the Target sit under it in one indented block (§2.3, #303).
     fn frame_generation_setting(&self, cx: &mut Context<Self>) -> AnyElement {
         let on_off = chips(
             "frame-generation",
@@ -805,8 +821,121 @@ impl SettingsDrawer {
             cx.listener(|this, i: &usize, _, cx| this.set_frame_generation(*i == 0, cx)),
         );
         let line = if self.model.frame_generation { crate::video::framegen::hint_line(self.model.frame_generation_state) } else { None };
-        let target = self.model.frame_generation.then(|| self.frame_generation_target(cx));
-        setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, target)
+        let under = self.model.frame_generation.then(|| self.frame_generation_options(cx));
+        setting_parts("Frame generation", hints::FRAME_GENERATION, on_off, None, line, under)
+    }
+
+    /// What Frame generation offers while it's On: the Engine, then the Quality (xReveal's
+    /// engine; a vendor engine replaces it) and the Target.
+    fn frame_generation_options(&self, cx: &mut Context<Self>) -> AnyElement {
+        let pal = theme::palette();
+        let focused = nav::focused("Engine") || nav::focused("Mode") || nav::focused("Target") || nav::focused("Custom target");
+        div()
+            .mt_1()
+            .pl(px(8.))
+            .border_l_2()
+            .border_color(if focused { pal.accent } else { pal.line })
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(self.frame_generation_engine(cx))
+            .child(self.frame_generation_quality(cx))
+            .child(self.frame_generation_target(cx))
+            .into_any_element()
+    }
+
+    /// The engine that makes the in-between frames (#303): xReveal's always; a vendor's appears
+    /// only where its runtime actually runs (§2.3's hiding rule — the row hides with just one).
+    /// A saved engine this machine can't run is greyed, keeps its key, and xReveal's runs for
+    /// the session.
+    fn frame_generation_engine(&self, cx: &mut Context<Self>) -> AnyElement {
+        let saved = self.model.frame_generation_engine;
+        let saved_unrunnable = saved != Engine::Ours && !self.model.engine_offered.contains(&saved);
+        // One runnable engine and nothing remembered beyond it: no row (§2.3). A remembered
+        // engine this machine can't run keeps the row, so the person sees it greyed and why.
+        if self.model.engine_offered.len() <= 1 && !saved_unrunnable {
+            return div().into_any_element();
+        }
+        let effective = self.model.engine_offered.iter().find(|e| **e == saved).copied().unwrap_or(Engine::Ours);
+        let names: Vec<&str> = self.model.engine_offered.iter().map(|e| e.label()).collect();
+        let which = chips(
+            "frame-generation-engine",
+            &names,
+            self.model.engine_offered.iter().position(|e| *e == effective).unwrap_or(0),
+            cx.listener(|this, i: &usize, _, cx| {
+                if let Some(e) = this.model.engine_offered.get(*i) {
+                    this.set_frame_generation_engine(*e, cx);
+                }
+            }),
+        );
+        // The saved engine this machine can't run: greyed beside the chips, xReveal's runs
+        // instead, and the line says why in that engine's own words.
+        let pal = theme::palette();
+        let greyed = saved_unrunnable.then(|| div().text_xs().text_color(pal.muted).line_through().child(saved.label()));
+        let note = saved_unrunnable.then(|| warn(unrunnable_reason(saved, self.model.fsr_unavailable)));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Engine"))
+            .child(div().flex().flex_wrap().items_center().gap_2().child(which).children(greyed))
+            .children(note)
+            .into_any_element()
+    }
+
+    fn set_frame_generation_engine(&mut self, engine: Engine, cx: &mut Context<Self>) {
+        if engine != self.model.frame_generation_engine {
+            self.model.frame_generation_engine = engine;
+            cx.emit(DrawerEvent::FrameGenerationEngine(engine));
+            cx.notify();
+        }
+    }
+
+    /// The Quality chips (#303): how xReveal's engine makes the in-between frames. Fine motion
+    /// appears only while the machine can hold it (§4's probe); a saved Fine on a machine that
+    /// can't shows Flow chosen and says why. With a vendor engine chosen the row is hidden.
+    fn frame_generation_quality(&self, cx: &mut Context<Self>) -> AnyElement {
+        // A vendor engine replaces Quality entirely; a saved-but-unrunnable one falls back to
+        // xReveal's, which has a Quality again.
+        let engine_runs = self.model.engine_offered.contains(&self.model.frame_generation_engine);
+        if self.model.frame_generation_engine != Engine::Ours && engine_runs {
+            return div().into_any_element();
+        }
+        let fine_hidden = self.model.fine_motion == Some(false);
+        let offered: Vec<Quality> = Quality::OFFERED.iter().copied().filter(|q| !fine_hidden || *q != Quality::Fine).collect();
+        // A Fine the machine can't hold runs Flow for the session: show Flow chosen.
+        let effective = if fine_hidden && self.model.frame_generation_quality == Quality::Fine { Quality::Flow } else { self.model.frame_generation_quality };
+        let at = offered.iter().position(|q| *q == effective).unwrap_or(1);
+        let names: Vec<&str> = offered.iter().map(|q| q.label()).collect();
+        let which = chips(
+            "frame-generation-quality",
+            &names,
+            at,
+            cx.listener(|this, i: &usize, _, cx| {
+                let offered = Quality::OFFERED.iter().copied().filter(|q| this.model.fine_motion != Some(false) || *q != Quality::Fine).collect::<Vec<_>>();
+                if let Some(q) = offered.get(*i) {
+                    this.set_frame_generation_quality(*q, cx);
+                }
+            }),
+        );
+        let note = (fine_hidden && self.model.frame_generation_quality == Quality::Fine).then(|| warn("The Quality mode needs a stronger GPU than this one; it's saved for a machine that has one.".into()));
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().text_xs().font_weight(FontWeight::MEDIUM).child("Mode"))
+            .child(which)
+            .child(hint(effective.hint()))
+            .children(note)
+            .into_any_element()
+    }
+
+    fn set_frame_generation_quality(&mut self, quality: Quality, cx: &mut Context<Self>) {
+        if quality != self.model.frame_generation_quality {
+            self.model.frame_generation_quality = quality;
+            cx.emit(DrawerEvent::FrameGenerationQuality(quality));
+            cx.notify();
+        }
     }
 
     /// Frame generation's Target, inside its setting while it's On: Your refresh, or a Custom
@@ -822,12 +951,7 @@ impl SettingsDrawer {
             cx.listener(|this, i: &usize, _, cx| this.choose_frame_generation_target(*i == 1, cx)),
         );
         let warning = target.zip(self.model.frame_generation_refresh).and_then(|(fps, hz)| crate::video::framegen::target_warning(fps, hz));
-        let focused = nav::focused("Target") || nav::focused("Custom target");
         div()
-            .mt_1()
-            .pl(px(8.))
-            .border_l_2()
-            .border_color(if focused { pal.accent } else { pal.line })
             .flex()
             .flex_col()
             .gap_2()
@@ -1440,6 +1564,22 @@ fn hint(text: &'static str) -> Div {
     div().w_full().text_xs().line_height(px(16.)).text_color(pal.muted).child(text)
 }
 
+/// Why a remembered engine doesn't run here, in that engine's own words (§2.3): FSR 3's comes
+/// from its probe once xReveal runs it (until then, that it doesn't yet); DLSS's and MetalFX's
+/// are what the machine lacks. xReveal's always runs.
+fn unrunnable_reason(engine: Engine, fsr_probe_reason: Option<&'static str>) -> String {
+    let why = match engine {
+        Engine::Ours => return String::new(),
+        Engine::Dlss => "NVIDIA DLSS needs an RTX 40 or 50.",
+        // On a Mac the probe's own reason (Windows-only) is the true one.
+        Engine::Fsr if !crate::platform::FSR_ENGINE_RUNS && cfg!(target_os = "windows") => "AMD FSR 3 doesn't run in xReveal yet.",
+        Engine::Fsr => fsr_probe_reason.unwrap_or("AMD FSR 3 doesn't run on this machine."),
+        Engine::MetalFx if cfg!(target_os = "macos") => "Apple MetalFX can't hold this Mac's refresh.",
+        Engine::MetalFx => "Apple MetalFX runs only on a Mac.",
+    };
+    format!("{why} xReveal's engine is running instead.")
+}
+
 fn warn(text: String) -> Div {
     let pal = theme::palette();
     div().text_xs().font_family(mono_family()).text_color(pal.warn).child(text)
@@ -1760,6 +1900,23 @@ fn quiet_button(id: &'static str, icon: IconName, label: &'static str) -> Statef
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_remembered_engine_says_why_in_its_own_words() {
+        use super::{Engine, unrunnable_reason};
+        let fsr_probe = Some("FSR 3's frame generation doesn't run on this machine.");
+        // The old note used FSR 3's probe reason for every engine, so a remembered DLSS read as FSR.
+        assert_eq!(unrunnable_reason(Engine::Dlss, fsr_probe), "NVIDIA DLSS needs an RTX 40 or 50. xReveal's engine is running instead.");
+        if crate::platform::FSR_ENGINE_RUNS || !cfg!(target_os = "windows") {
+            assert!(unrunnable_reason(Engine::Fsr, fsr_probe).starts_with("FSR 3's frame generation doesn't run"));
+        } else {
+            assert_eq!(unrunnable_reason(Engine::Fsr, fsr_probe), "AMD FSR 3 doesn't run in xReveal yet. xReveal's engine is running instead.");
+        }
+        assert!(unrunnable_reason(Engine::Fsr, None).starts_with("AMD FSR 3 doesn't run"));
+        assert_eq!(unrunnable_reason(Engine::Fsr, Some("FSR 3 is Windows-only.")).starts_with("FSR 3 is Windows-only."), !cfg!(target_os = "windows"), "a Mac keeps the probe's reason");
+        assert!(unrunnable_reason(Engine::MetalFx, None).contains("Apple MetalFX"));
+        assert_eq!(unrunnable_reason(Engine::Ours, fsr_probe), "");
+    }
+
     // Not `super::*`: GPUI's prelude has its own `test` attribute that would replace std's.
     use super::{DelaySettings, SLIDE_IN, SLIDE_OUT, Slide, TargetRatio, VideoFormat, input_label, input_lag_warning, preset_label, readout, typed_target};
     use std::time::Duration;

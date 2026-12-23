@@ -39,6 +39,10 @@ impl GpuTime {
         if end > from {
             self.counted_to = end;
             self.add(now, Duration::from_secs_f64(end - from));
+        } else if std::env::var_os("XREVEAL_GPU_DEBUG").is_some_and(|v| v == "1") {
+            // Developer diagnostic (#307): a span the dedup rejected — the numbers say whether
+            // the high-water mark ate real work.
+            eprintln!("gpu: span rejected start={start:.3} end={end:.3} counted_to={:.3}", self.counted_to);
         }
     }
 

@@ -571,6 +571,19 @@ impl State {
     }
 }
 
+/// The Quality the video thread is handed (#303, #308): the remembered one with xReveal's engine,
+/// except that a Fine motion the probe hid runs Flow (as the drawer shows it), and Flow under a
+/// vendor engine, which has no Quality of its own. Every apply goes through it, so a re-apply
+/// after the probe (a vendor answer landing, a setting changing) can't hand Fine back.
+pub fn quality_to_run(engine: crate::setup::Engine, remembered: crate::setup::Quality, fine_motion: Option<bool>) -> crate::setup::Quality {
+    use crate::setup::{Engine, Quality};
+    match (engine, remembered) {
+        (Engine::Ours, Quality::Fine) if fine_motion == Some(false) => Quality::Flow,
+        (Engine::Ours, quality) => quality,
+        _ => Quality::Flow,
+    }
+}
+
 /// The hint's second line (§2.3), following the state.
 pub fn hint_line(state: State) -> Option<String> {
     match state {
@@ -631,6 +644,17 @@ pub fn reset_for(event: Event) -> Reset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fine_the_probe_hid_is_never_handed_back() {
+        use crate::setup::{Engine, Quality};
+        // #308: on the M3 the app re-applied Fine after the probe hid it, and Fine ran.
+        assert_eq!(quality_to_run(Engine::Ours, Quality::Fine, Some(false)), Quality::Flow);
+        assert_eq!(quality_to_run(Engine::Ours, Quality::Fine, Some(true)), Quality::Fine);
+        assert_eq!(quality_to_run(Engine::Ours, Quality::Fine, None), Quality::Fine, "not probed yet: the video thread decides");
+        assert_eq!(quality_to_run(Engine::Ours, Quality::Blend, Some(false)), Quality::Blend);
+        assert_eq!(quality_to_run(Engine::MetalFx, Quality::Fine, Some(true)), Quality::Flow, "a vendor engine has no Quality");
+    }
 
     /// Capture times at `capture_rate` for `seconds`, and which of them are new for a game at
     /// `game_rate` (a new game frame is caught by the first capture at or after it).
