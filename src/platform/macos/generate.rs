@@ -34,7 +34,7 @@ use objc2_metal::{
 };
 use objc2_quartz_core::{CACurrentMediaTime, CAFrameRateRange, CAMetalDrawable};
 
-use super::framegen::{FINE_BUDGET_MS, Shaders, Sized, Tier, blend, copy, pre_pass, probe_fine, tier_for};
+use super::framegen::{FINE_BUDGET_MS, Shaders, Sized, Tier, blend, copy, fine_offered, pre_pass, probe_fine, tier_for};
 use super::super::metalfx;
 use super::super::surface::Tick;
 use super::{InFlight, Renderer, Texture, luma_step, record_gpu_time, with_luma};
@@ -253,11 +253,12 @@ pub(super) fn run(r: &mut Renderer, slot: &FrameSlot<PixelBuffer>, shared: &Arc<
     // and a session that asked for it uses Flow.
     if lock(&shared.framegen).fine_ok.is_none() {
         let fine_ms = probe_fine(&r.target.device, &r.pass.queue, shaders);
-        if let Some(ms) = fine_ms {
-            crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})"));
+        match fine_ms {
+            Some(ms) => crate::log::info("framegen", &format!("the Fine-motion probe measured {ms:.2} ms a pair (budget {FINE_BUDGET_MS})")),
+            None => crate::log::info("framegen", "the Fine-motion probe couldn't run; Fine stays offered"),
         }
         let mut fg = lock(&shared.framegen);
-        fg.fine_ok = Some(fine_ms.is_some_and(|ms| ms <= FINE_BUDGET_MS));
+        fg.fine_ok = Some(fine_offered(fine_ms));
         if fg.fine_ok == Some(false) && fg.quality == crate::setup::Quality::Fine {
             fg.quality = crate::setup::Quality::Flow;
         }

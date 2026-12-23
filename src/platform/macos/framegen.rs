@@ -81,6 +81,13 @@ pub(super) fn fine_block() -> f32 {
 /// leaves the blend and the presentation their room inside 20%.
 pub(super) const FINE_BUDGET_MS: f64 = 2.5;
 
+/// Whether the probe's answer keeps Fine offered: within budget, or no answer at all — a probe
+/// that couldn't run says nothing about the machine, so it never hides Fine (as documented).
+/// The same rule as Windows' (#308).
+pub(super) fn fine_offered(fine_ms: Option<f64>) -> bool {
+    fine_ms.is_none_or(|ms| ms <= FINE_BUDGET_MS)
+}
+
 /// The one-shot Fine-motion probe (§4, #303): 24 timed pairs of the fine pre-pass at 1080p on
 /// the real device, each pair the command buffer's own GPU start→end interval, median per pair.
 /// Runs once, while Frame generation is still finding its cadence, so the frames it would have
@@ -562,6 +569,18 @@ pub(super) fn copy(sh: &Shaders, command_buffer: &CommandBuffer, from: &Protocol
     }
     encoder.endEncoding();
     Ok(())
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use super::*;
+
+    #[test]
+    fn a_probe_that_could_not_run_keeps_fine_offered() {
+        assert!(fine_offered(None), "no answer says nothing about the machine");
+        assert!(fine_offered(Some(FINE_BUDGET_MS)));
+        assert!(!fine_offered(Some(FINE_BUDGET_MS + 0.01)));
+    }
 }
 
 #[cfg(test)]
